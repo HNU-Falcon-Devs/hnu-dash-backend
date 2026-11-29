@@ -48,6 +48,14 @@ jobs:
           python3 scripts/test_offline_b2.py upgrade-seed
           npm run supabase -- migration up --local
           python3 scripts/test_offline_b2.py upgrade-check
+      - name: Verify populated v1 and B2 survive Entry-B upgrade
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          npm run supabase -- db reset --version 20261127182800
+          python3 scripts/test_offline_entry.py upgrade-seed
+          npm run supabase -- migration up --local
+          python3 scripts/test_offline_entry.py upgrade-check
       - name: Reset and lint database
         run: |
           npm run supabase -- db reset
@@ -86,6 +94,10 @@ jobs:
         env:
           HNU_DASH_ISOLATED_TEST_DB: '1'
         run: python3 scripts/test_offline_b2.py races
+      - name: Verify Entry-B creation and setup races with two sessions
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: python3 scripts/test_offline_entry.py races
       - name: Verify signed membership intents and concurrency
         env:
           HNU_DASH_ISOLATED_TEST_DB: '1'
