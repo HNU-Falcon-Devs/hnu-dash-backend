@@ -200,7 +200,7 @@ begin
   perform offline_b1_private.check_page_v2(p_limit,p_offset);
   active_org:=offline_b1_private.entry_manager_org(p_organization_id,false);
   with scoped as (
-    select e.* from public.events e join offline_b1_private.event_creation_receipts r on r.event_id=e.id
+    select e as ev,e.starts_at,e.id from public.events e join offline_b1_private.event_creation_receipts r on r.event_id=e.id
     where e.organization_id=p_organization_id and e.policy_version=2
   ), page as (
     select s.* from scoped s order by s.starts_at desc,s.id limit p_limit offset p_offset
@@ -208,7 +208,7 @@ begin
   select jsonb_build_object('policy_version',2,'organization_id',p_organization_id,
     'creation_enabled',active_org and exists(select 1 from offline_b1_private.entry_enabled_organizations g
       where g.organization_id=p_organization_id),
-    'items',(select coalesce(jsonb_agg(offline_b1_private.entry_event_item(p)
+    'items',(select coalesce(jsonb_agg(offline_b1_private.entry_event_item(p.ev)
       order by p.starts_at desc,p.id),'[]'::jsonb) from page p),
     'total',(select count(*) from scoped)) into answer;
   return answer;
