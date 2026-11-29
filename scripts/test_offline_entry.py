@@ -19,6 +19,8 @@ def snapshot():
         "public.events", "public.event_checkpoints", "public.event_roster",
         "public.event_staff", "public.attendance_scans", "public.attendance_records",
         "public.offline_preparations", "public.offline_capture_claims",
+        "public.offline_upload_seals", "public.offline_preparation_accounting",
+        "public.offline_claim_reviews", "public.offline_reconciliation_confirmations",
         "offline_b1_private.closures", "offline_b1_private.effective_windows",
         "offline_b1_private.deadline_extensions", "offline_b1_private.preparations",
         "offline_b1_private.claims_v2", "offline_b1_private.accounting_v2",
