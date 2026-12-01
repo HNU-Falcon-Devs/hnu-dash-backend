@@ -112,7 +112,7 @@ from public.event_checkpoints where id='{b1.C(103)}';
             assert before["snapshot"]["offline_b1_private.entry_enabled_organizations"]
         for actor, expression, original in before["replays"]:
             b1.same_receipt(original, rpc(actor, expression))
-        assert snapshot() == before["snapshot"], "Entry upgrade replay mutated historical rows"
+        assert snapshot(correction) == before["snapshot"], "Entry upgrade replay mutated historical rows"
         assert rpc(b2.HEAD, f"public.list_managed_events_v2('{b2.ORG}')")["total"] == 0
         assert rpc(b2.STAFF, "public.list_assigned_events_v2()")["total"] == 0
         path.unlink()
