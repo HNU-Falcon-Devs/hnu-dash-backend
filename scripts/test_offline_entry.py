@@ -13,7 +13,7 @@ import test_offline_b2 as b2
 sql, rpc, race = b1.sql, b1.rpc, b1.race
 
 
-def snapshot():
+def snapshot(entry=False):
     # Compare populated rows, not only schema presence or empty-table counts.
     relations = (
         "public.events", "public.event_checkpoints", "public.event_roster",
@@ -27,6 +27,8 @@ def snapshot():
         "offline_b1_private.seals_v2", "offline_b1_private.reviews_v2",
         "offline_b1_private.confirmations_v2", "offline_b1_private.finalizations_v2",
     )
+    if entry:
+        relations += ("offline_b1_private.entry_enabled_organizations", "offline_b1_private.event_creation_receipts")
     return {
         table: json.loads(sql(f"select coalesce(jsonb_agg(to_jsonb(x) order by "
                               f"to_jsonb(x)::text collate \"C\"),'[]'::jsonb) from {table} x;"))
@@ -35,8 +37,9 @@ def snapshot():
 
 
 def upgrade(mode):
-    path = Path(os.environ["RUNNER_TEMP"]) / "hnu-dash-entry-populated-snapshot.json"
-    if mode == "upgrade-seed":
+    correction = mode.startswith("correction-")
+    path = Path(os.environ["RUNNER_TEMP"]) / f"hnu-dash-entry-{mode.split('-')[0]}-snapshot.json"
+    if mode.endswith("-seed"):
         b1.actors()
         for i in (101, 102, 103):
             b1.fixture(i, False)
@@ -86,23 +89,34 @@ from public.event_checkpoints where id='{b1.C(103)}';
             (b2.HEAD, b2.confirm(2), confirmed),
             (b2.HEAD, b2.finalize(2), finalized),
         ]
-        before = snapshot()
+        if correction:
+            actors()
+            receipt = rpc(HEAD, create(91))
+            event = receipt["event_id"]
+            rpc(HEAD, checkpoint(event, 91))
+            rpc(HEAD, freeze(event))
+            replays.append((HEAD, create(91), receipt))
+        before = snapshot(correction)
         assert before["offline_b1_private.claims_v2"] and before["offline_b1_private.finalizations_v2"]
         assert before["public.offline_capture_claims"] and before["public.attendance_records"]
         path.write_text(json.dumps({"snapshot": before, "replays": replays}))
         print("Entry populated v1/B1/B2 snapshot seeded", flush=True)
     else:
         before = json.loads(path.read_text())
-        assert snapshot() == before["snapshot"], "Entry upgrade mutated existing rows"
-        for table in ("entry_enabled_organizations", "event_creation_receipts"):
-            assert sql(f"select count(*) from offline_b1_private.{table};") == "0"
+        assert snapshot(correction) == before["snapshot"], "Entry upgrade mutated existing rows"
+        if not correction:
+            for table in ("entry_enabled_organizations", "event_creation_receipts"):
+                assert sql(f"select count(*) from offline_b1_private.{table};") == "0"
+        else:
+            assert before["snapshot"]["offline_b1_private.event_creation_receipts"]
+            assert before["snapshot"]["offline_b1_private.entry_enabled_organizations"]
         for actor, expression, original in before["replays"]:
             b1.same_receipt(original, rpc(actor, expression))
         assert snapshot() == before["snapshot"], "Entry upgrade replay mutated historical rows"
         assert rpc(b2.HEAD, f"public.list_managed_events_v2('{b2.ORG}')")["total"] == 0
         assert rpc(b2.STAFF, "public.list_assigned_events_v2()")["total"] == 0
         path.unlink()
-        print("Entry populated v1/B1/B2 upgrade and twelve exact replays PASS", flush=True)
+        print(f"{mode}: populated rows and {len(before['replays'])} exact replays PASS", flush=True)
 
 
 def ident(kind, number):
@@ -239,9 +253,9 @@ def races():
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else ""
-    if mode in ("upgrade-seed", "upgrade-check"):
+    if mode in ("upgrade-seed", "upgrade-check", "correction-seed", "correction-check"):
         upgrade(mode)
     elif mode == "races":
         races()
     else:
-        raise SystemExit("Expected upgrade-seed, upgrade-check or races")
+        raise SystemExit("Expected upgrade-seed, upgrade-check, correction-seed, correction-check or races")
