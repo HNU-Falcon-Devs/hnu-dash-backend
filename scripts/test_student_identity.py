@@ -47,6 +47,7 @@ def wait_for(query, expected="t"):
 mode = sys.argv[1] if len(sys.argv) > 1 else "races"
 if mode == "upgrade-seed":
     sql(f"""
+    begin;
     insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at)
     values ('{ADMIN}','00000000-0000-0000-0000-000000000000','authenticated','authenticated','a1a-admin@hnu.edu.ph',now(),now(),now()),
            ('{STUDENT}','00000000-0000-0000-0000-000000000000','authenticated','authenticated','a1a-student@hnu.edu.ph',now(),now(),now());
@@ -59,10 +60,14 @@ if mode == "upgrade-seed":
       values ('{ORG}','{STUDENT}','staff','{ADMIN}');
     insert into public.events(id,organization_id,created_by,title,starts_at,ends_at)
       values ('{EVENT}','{ORG}','{ADMIN}','Historic Event','2040-01-01','2040-01-02');
+    set local role authenticated;
+    select set_config('request.jwt.claim.sub','{ADMIN}',true);
     insert into public.event_checkpoints(event_id,label,direction,opens_at,closes_at)
       values ('{EVENT}','Morning In','IN','2040-01-01 08:00+08','2040-01-01 09:00+08');
+    reset role;
     insert into public.event_roster(event_id,student_id,student_name,program_code,year_level,frozen_at)
       values ('{EVENT}','{SID}','Historic Synthetic','BSIT',2,now());
+    commit;
     """)
     print("A1A_PASS populated pre-migration rows seeded")
     sys.exit(0)
