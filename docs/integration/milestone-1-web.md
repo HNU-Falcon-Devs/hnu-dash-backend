@@ -17,8 +17,8 @@ only operations actually implemented here.
   Local Inbucket supports development without external SMTP; hosted email delivery
   may require an approved SMTP provider. No SMTP account is provisioned here.
 - An HNU email proves only control of an email address, **not** a student ID or
-  privilege. Account/student linkage is administrator-only with human verified
-  institutional evidence. There is no student self-claim.
+  privilege. A1a adds caller-only exact authoritative roster matching; see
+  [student identity](student-identity-a1a.md). The old admin bind is retired.
 - Platform administrators are provisioned by an authorized database operator,
   never from signup or user-editable metadata. Example (after independently
   verifying the user's HNU account and permission):
@@ -51,7 +51,8 @@ are governed by RLS and narrow column privileges.
 | Import roster CSV | Parse to JSON `{rows:[{student_id,full_name,program_code,year_level}]}` then `rpc('import_students',{rows})` | Platform admin only, atomic import; upserts existing IDs; duplicate IDs within same batch reject all |
 | Freeze event roster | `rpc('freeze_event_roster',{eid})` | Leader/admin; requires at least one valid checkpoint within the event schedule and a nonempty eligible BSIT roster; creates immutable snapshot |
 | Read frozen roster | `from('event_roster').select(...).eq('event_id',eid)` | Leader/admin of owning organization |
-| Bind verified student account | `rpc('bind_student_account',{actor_id,sid})` | Platform admin only, after independent ID verification; unique student link |
+| Bind own student account | `rpc('onboard_student_identity')` | Caller-only exact live roster/Auth match; `linked` or generic `not_linked` |
+| My account identity | `rpc('my_account_identity')` | Caller-only verified identity, qualified student fields, active org roles and admin status |
 
 `event_checkpoints` columns: `event_id`, `label`, `direction` (`IN`/`OUT`),
 `opens_at`, `closes_at`, `sort_order`. They are arbitrary per event, with

@@ -70,6 +70,15 @@ jobs:
           python3 scripts/test_offline_entry.py correction-seed
           npm run supabase -- migration up --local
           python3 scripts/test_offline_entry.py correction-check
+      - name: Verify populated A1a student identity upgrade
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          python3 -m py_compile scripts/test_student_identity.py
+          npm run supabase -- db reset --version 20261201110000
+          python3 scripts/test_student_identity.py upgrade-seed
+          npm run supabase -- migration up --local
+          python3 scripts/test_student_identity.py upgrade-check
       - name: Reset and lint database
         run: |
           npm run supabase -- db reset
@@ -116,6 +125,16 @@ jobs:
         env:
           HNU_DASH_ISOLATED_TEST_DB: '1'
         run: node scripts/test_verified_membership.mjs
+      - name: Verify student identity lock races
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: python3 scripts/test_student_identity.py races
+      - name: Verify student identity with Auth-issued API sessions
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          node --check scripts/test_student_identity_api.mjs
+          node scripts/test_student_identity_api.mjs
       - name: Stop local Supabase
         if: always()
         run: npm run supabase -- stop
