@@ -35,3 +35,9 @@ S00 proposed design for assessment (not yet an approved schema/API): attach fine
 Owner also identified initial test flight as SYComP and all BSIT students (configuration, not a global restriction), SYComP-first branding, student dataset to be supplied when needed and reported HNU ID QR payload as plain student ID with representative sample to be supplied when needed. These are planning inputs, not verified QR/institutional data/brand asset or pilot deployment approval. Preserve existing synthetic-only boundaries and release gates.
 
 Decision record: https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7400821773
+
+## Owner clarification — external payment and manual settlement
+
+Owner confirms no payment system in DASH. Students pay through the appropriate officer outside DASH; authorized officers manually update attendance-fine settlement records. This refines the preceding exclusion of payment ledgers: minimal settlement tracking is in MVP scope, not payment processing, cash handling, financial accounting, wallet, gateway, or sanctions enforcement. Exact scoped settlement authority, whether partial/aggregate payments are supported, audit and reversal semantics, student visibility and treatment of approved disputes after settlement remain contract-design decisions. Preserve original attendance evidence and assessed-fine history; no implicit payment or financial authority from event scanning assignment. Institutional approval remains required. No implementation, merge or deployment authorized.
+
+Decision record: https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7400861379
