@@ -64,6 +64,20 @@ select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000001'
 select is(public.import_student_identities('[{"student_id":"00000006","full_name":"Unconfirmed Roster","program_code":"BSIT","year_level":1,"institutional_email":"unconfirmed@hnu.edu.ph"}]'),1,
  'active roster entry may await email confirmation');
 reset role;
+insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at)
+values
+('a1000000-0000-4000-8000-000000000008','00000000-0000-0000-0000-000000000000','authenticated','authenticated','absent-profile@hnu.edu.ph',now(),now(),now()),
+('a1000000-0000-4000-8000-000000000009','00000000-0000-0000-0000-000000000000','authenticated','authenticated',' padded@hnu.edu.ph ',now(),now(),now());
+insert into public.platform_admins(user_id) values('a1000000-0000-4000-8000-000000000009');
+insert into public.organization_memberships(organization_id,user_id,role,granted_by)
+values('a1000000-0000-4000-8000-000000000011','a1000000-0000-4000-8000-000000000009','staff','a1000000-0000-4000-8000-000000000001');
+set local role authenticated;
+select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000001',true);
+select is(public.import_student_identities('[{"student_id":"00000007","full_name":"Absent Profile","program_code":"BSIT","year_level":1,"institutional_email":"absent-profile@hnu.edu.ph"}]'),1,
+ 'admin imports a separate absent-profile fixture');
+select ok(public.my_account_identity()->>'platform_admin'='true',
+ 'verified platform administrator is projected as effective admin');
+reset role;
 insert into public.profiles(user_id,student_id) values
  ('a1000000-0000-4000-8000-000000000006','00000003');
 set local role authenticated;
@@ -83,11 +97,18 @@ select is(public.onboard_student_identity()->>'status','not_linked',
  'caller linked to another student cannot silently rebind');
 reset role;
 delete from public.profiles where user_id='a1000000-0000-4000-8000-000000000002';
+insert into public.profiles(user_id,student_id,linked_at)
+ values('a1000000-0000-4000-8000-000000000002',null,'2030-01-02 03:04:05+00');
+select is((select count(*)::int from public.profiles
+ where user_id='a1000000-0000-4000-8000-000000000002' and student_id is null),1,
+ 'existing unlinked profile is present before onboarding');
 
 set local role authenticated;
 select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000002',true);
-select is(public.onboard_student_identity()->>'status','linked','exact normalized match links caller');
-select is(public.onboard_student_identity()->>'status','linked','same mapping is idempotent');
+select is(public.onboard_student_identity()->>'status','linked',
+ 'existing NULL-student profile links by exact normalized match');
+select is(public.onboard_student_identity()->>'status','linked',
+ 'same existing-profile mapping is idempotent');
 select is(public.my_account_identity()->'student'->>'student_id','00000003',
  'caller sees own canonical text ID');
 select is(public.my_account_identity()->'student'->>'full_name','Four Field Edit',
@@ -106,8 +127,31 @@ select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000006'
 select is(public.onboard_student_identity()->>'status','not_linked','unlinked officer remains unlinked');
 select is(jsonb_array_length(public.my_account_identity()->'organization_roles'),2,
  'officer retains both independent org roles');
+select ok(public.hnu_verified_user(),
+ 'ordinary confirmed officer passes existing Backend verification');
+select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000009',true);
+select ok(not public.hnu_verified_user(),
+ 'outer-padded email does not pass existing Backend verification');
+select is(public.my_account_identity()->>'verified_email','padded@hnu.edu.ph',
+ 'A1a normalization still recognizes the padded address');
+select is(jsonb_array_length(public.my_account_identity()->'organization_roles'),0,
+ 'unverified account receives no effective organization roles');
+select is(public.my_account_identity()->>'platform_admin','false',
+ 'unverified account receives no effective platform admin claim');
+select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000008',true);
+select is(public.onboard_student_identity()->>'status','linked',
+ 'caller with absent profile row links successfully');
+select is(public.onboard_student_identity()->>'status','linked',
+ 'absent-profile mapping retries idempotently');
 
 reset role;
+select is((select linked_at from public.profiles
+ where user_id='a1000000-0000-4000-8000-000000000002'),
+ '2030-01-02 03:04:05+00'::timestamptz,
+ 'linking existing NULL profile preserves unrelated profile data');
+select is((select count(*)::int from public.profiles
+ where user_id='a1000000-0000-4000-8000-000000000002' and student_id='00000003'),1,
+ 'NULL-profile onboarding keeps exactly one profile row');
 insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at)
 values ('a1000000-0000-4000-8000-000000000007','00000000-0000-0000-0000-000000000000','authenticated','authenticated','STUDENT@hnu.edu.ph',null,now(),now());
 set local role authenticated;

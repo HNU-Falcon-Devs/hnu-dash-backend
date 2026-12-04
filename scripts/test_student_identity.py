@@ -131,3 +131,76 @@ out, err = holder.communicate(timeout=10)
 assert holder.returncode == 0, (out, err)
 assert sql(f"select full_name from public.students where student_id='{SID}'") == "Race Imported"
 print("A1A_PASS competing import times out without partial edit")
+
+# Two transactions claim the same normalized email for different IDs. The
+# winner reaches PgSleep only after its import has written the uncommitted row.
+claim_email = "a1a-competing@hnu.edu.ph"
+winner_sid = "000A1A0002"
+loser_sid = "000A1A0003"
+winner = session(f"""begin;
+set application_name='a1a-email-winner';
+set local role authenticated;
+select set_config('request.jwt.claim.sub','{ADMIN}',true);
+select public.import_student_identities('[{{"student_id":"{winner_sid}","full_name":"Claim Winner","program_code":"BSIT","year_level":1,"institutional_email":"{claim_email}"}}]');
+select pg_sleep(3);
+commit;
+""")
+wait_for("select exists(select 1 from pg_stat_activity where application_name='a1a-email-winner' and wait_event='PgSleep')")
+assert sql(f"select count(*) from public.students where student_id in ('{winner_sid}','{loser_sid}')") == "0"
+loser_query = f"""begin; set local role authenticated;
+select set_config('request.jwt.claim.sub','{ADMIN}',true);
+select public.import_student_identities('[{{"student_id":"{loser_sid}","full_name":"Claim Loser","program_code":"BSIT","year_level":1,"institutional_email":"{claim_email.upper()}"}}]'); commit;"""
+loser = subprocess.run(PSQL, input=loser_query, text=True,
+                       capture_output=True, timeout=10)
+assert loser.returncode != 0 and "lock timeout" in loser.stderr.lower(), loser.stderr
+assert sql(f"select count(*) from public.students where student_id='{loser_sid}'") == "0"
+out, err = winner.communicate(timeout=10)
+assert winner.returncode == 0, (out, err)
+assert sql(f"select student_id from public.students where institutional_email='{claim_email}'") == winner_sid
+retry = subprocess.run(PSQL, input=loser_query, text=True,
+                       capture_output=True, timeout=10)
+assert retry.returncode != 0 and "duplicate key value" in retry.stderr.lower(), retry.stderr
+assert sql(f"select count(*) from public.students where student_id='{loser_sid}'") == "0"
+assert sql(f"select count(*) from public.students where institutional_email='{claim_email}'") == "1"
+print("A1A_PASS competing normalized email claim blocks, times out, and retry hits uniqueness")
+
+
+def competing_onboarding(user_id, student_id, email, existing_null):
+    sql(f"""insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at)
+    values ('{user_id}','00000000-0000-0000-0000-000000000000','authenticated','authenticated','{email}',now(),now(),now());
+    insert into public.students(student_id,full_name,program_code,year_level,institutional_email)
+    values ('{student_id}','Concurrent Student','BSIT',1,'{email}');""")
+    if existing_null:
+        sql(f"""insert into public.profiles(user_id,student_id,linked_at)
+        values ('{user_id}',null,'2030-01-02 03:04:05+00');""")
+    label = "null-profile" if existing_null else "absent-profile"
+    winner = session(f"""begin;
+    set application_name='a1a-onboard-{label}';
+    set local role authenticated;
+    select set_config('request.jwt.claim.sub','{user_id}',true);
+    select public.onboard_student_identity()->>'status';
+    select pg_sleep(3);
+    commit;
+    """)
+    wait_for(f"select exists(select 1 from pg_stat_activity where application_name='a1a-onboard-{label}' and wait_event='PgSleep')")
+    assert sql(f"select count(*) from public.profiles where user_id='{user_id}' and student_id='{student_id}'") == "0"
+    contender = sql(f"""begin; set local role authenticated;
+    select set_config('request.jwt.claim.sub','{user_id}',true);
+    select public.onboard_student_identity()->>'status'; rollback;""").splitlines()[-1]
+    assert contender == "not_linked", contender
+    out, err = winner.communicate(timeout=10)
+    assert winner.returncode == 0 and "linked" in out.splitlines(), (out, err)
+    retry = sql(f"""begin; set local role authenticated;
+    select set_config('request.jwt.claim.sub','{user_id}',true);
+    select public.onboard_student_identity()->>'status'; commit;""").splitlines()[-1]
+    assert retry == "linked", retry
+    assert sql(f"select count(*) from public.profiles where user_id='{user_id}' and student_id='{student_id}'") == "1"
+    if existing_null:
+        assert sql(f"select (linked_at='2030-01-02 03:04:05+00')::int from public.profiles where user_id='{user_id}'") == "1"
+    print(f"A1A_PASS simultaneous {label} onboarding denies contender, retries, keeps one association")
+
+
+competing_onboarding("a1a20000-0000-4000-8000-000000000005",
+                     "000A1A0004", "a1a-concurrent-null@hnu.edu.ph", True)
+competing_onboarding("a1a20000-0000-4000-8000-000000000006",
+                     "000A1A0005", "a1a-concurrent-absent@hnu.edu.ph", False)

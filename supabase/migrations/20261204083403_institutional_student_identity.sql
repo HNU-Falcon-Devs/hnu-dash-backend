@@ -120,6 +120,7 @@ create function public.onboard_student_identity()
 returns jsonb language plpgsql security definer set search_path = ''
 set lock_timeout = '250ms' as $$
 declare uid uuid := auth.uid(); n text; sid text; prior_sid text;
+  has_profile boolean;
 begin
   if uid is null then return jsonb_build_object('status','not_linked'); end if;
   if current_setting('transaction_isolation') <> 'read committed' then
@@ -138,12 +139,20 @@ begin
     if sid is null then return jsonb_build_object('status','not_linked'); end if;
     select p.student_id into prior_sid from public.profiles p
       where p.user_id=uid for update nowait;
+    has_profile := found;
     if prior_sid is not null and prior_sid <> sid or
        exists(select 1 from public.profiles p where p.student_id=sid and p.user_id<>uid) then
       return jsonb_build_object('status','not_linked');
     end if;
-    if prior_sid is null then
+    if not has_profile then
       insert into public.profiles(user_id,student_id) values(uid,sid);
+    elsif prior_sid is null then
+      -- Keep the existing profile row and its other fields intact.
+      update public.profiles p set student_id=sid
+        where p.user_id=uid and p.student_id is null;
+      if not found then
+        raise exception 'Stale profile' using errcode='PZ002';
+      end if;
     end if;
     -- Fresh snapshots after the write catch observed Auth/roster changes.
     if not identity_private.unique_auth_email(n,uid) or not exists(
@@ -171,11 +180,13 @@ begin
     where u.id=uid and u.email_confirmed_at is not null;
   if n is null then return jsonb_build_object('user_id',uid,'verified_email',null,
     'student',null,'organization_roles','[]'::jsonb,'platform_admin',false); end if;
-  is_admin := exists(select 1 from public.platform_admins a where a.user_id=uid);
-  select coalesce(jsonb_agg(jsonb_build_object('organization_id',m.organization_id,
-      'role',m.role) order by m.organization_id),'[]'::jsonb) into roles
-    from public.organization_memberships m join public.organizations o
-      on o.id=m.organization_id where m.user_id=uid and m.active and o.active;
+  is_admin := public.is_platform_admin();
+  if public.hnu_verified_user() then
+    select coalesce(jsonb_agg(jsonb_build_object('organization_id',m.organization_id,
+        'role',m.role) order by m.organization_id),'[]'::jsonb) into roles
+      from public.organization_memberships m join public.organizations o
+        on o.id=m.organization_id where m.user_id=uid and m.active and o.active;
+  end if;
   if identity_private.unique_auth_email(n,uid) then
     select jsonb_build_object('student_id',s.student_id,'full_name',s.full_name,
       'program_code',s.program_code,'year_level',s.year_level) into linked
