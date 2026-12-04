@@ -52,3 +52,7 @@ Decision record: https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#i
 ## Post-I1 assessment
 
 See [S00 A0 architecture assessment](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7400966395) for source findings, proposed implementation slices and A1 acceptance targets. No new runtime contract or implementation authority.
+
+## A1 design checkpoint
+
+See [A1 proposed implementation contract](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7401019908) for scoped identity matching, delegated authority, compatibility, security and synthetic acceptance requirements. Pending owner design disposition; existing runtime contracts remain authoritative.
