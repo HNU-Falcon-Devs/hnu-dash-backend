@@ -95,7 +95,9 @@ values ('{SID}','Race Student','BSIT',1,'a1a-race@hnu.edu.ph');
 """)
 holder = session(f"""begin;
 set application_name='a1a-student-lock';
-select student_id from public.students where student_id='{SID}' for update;
+set local role authenticated;
+select set_config('request.jwt.claim.sub','{ADMIN}',true);
+select public.import_student_identities('[{{"student_id":"{SID}","full_name":"Race Imported","program_code":"BSIT","year_level":1,"institutional_email":"a1a-race@hnu.edu.ph"}}]');
 select pg_sleep(3);
 commit;
 """)
@@ -111,7 +113,7 @@ select set_config('request.jwt.claim.sub','{STUDENT}',true);
 select public.onboard_student_identity()->>'status'; commit;""").splitlines()[-1]
 assert linked == "linked", linked
 assert sql(f"select count(*) from public.profiles where user_id='{STUDENT}' and student_id='{SID}'") == "1"
-print("A1A_PASS locked row denies safely; retry binds once")
+print("A1A_PASS concurrent import denies bind safely; retry binds once")
 
 holder = session(f"""begin;
 set application_name='a1a-import-lock';
@@ -127,5 +129,5 @@ select public.import_student_identities('[{{"student_id":"{SID}","full_name":"Ra
 assert attempt.returncode != 0 and "lock timeout" in attempt.stderr.lower(), attempt.stderr
 out, err = holder.communicate(timeout=10)
 assert holder.returncode == 0, (out, err)
-assert sql(f"select full_name from public.students where student_id='{SID}'") == "Race Student"
+assert sql(f"select full_name from public.students where student_id='{SID}'") == "Race Imported"
 print("A1A_PASS competing import times out without partial edit")
