@@ -3,7 +3,8 @@ begin;
 
 alter table public.students add column institutional_email text
   check (institutional_email is null or
-    institutional_email = membership_private.valid_email(institutional_email));
+    (membership_private.valid_email(institutional_email) is not null and
+     institutional_email = membership_private.valid_email(institutional_email)));
 create unique index students_institutional_email_unique
   on public.students(institutional_email) where institutional_email is not null;
 

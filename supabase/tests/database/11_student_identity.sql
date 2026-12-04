@@ -21,6 +21,8 @@ insert into public.students(student_id,full_name,program_code,year_level,active)
 ('00000002','Retired Student','BSIT',2,false);
 insert into public.profiles(user_id,student_id) values
 ('a1000000-0000-4000-8000-000000000003','00000001');
+select throws_ok($q$insert into public.students(student_id,full_name,program_code,year_level,institutional_email)
+ values('BAD-EMAIL','Bad Synthetic','BSIT',1,'not-hnu@example.test')$q$,'23514');
 
 select ok(not has_table_privilege('authenticated','public.profiles','SELECT'),
  'raw historical links are not selectable');
