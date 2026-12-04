@@ -24,7 +24,7 @@ Current gap evidence: [membership contract](https://github.com/HNU-Falcon-Devs/h
 
 Assessment must establish exact student identity source, delegated authorization and revocation, event audience selection, immutable participant requirements, grace and clearance authority, safe correction history, migration compatibility and privacy-safe student reads before assigning implementation. Test multi-org isolation, no self-promotion, assignment-specific scanning, distinct obligations and frozen history, ambiguous identity denial, own-record-only access, deadline edges, unresolved disputes and scoped exceptional corrections. These are assessment targets, not executed tests or final API designs.
 
-Inspected baseline: Backend `317a15a5c70760b23ef6b09583c342c8f1af7544`, Web draft #36 `a26c54f3362f5b6cd9b78427c6770a297f029873`, Mobile draft #25 `4cefc9930daa4f454a2e0fe6d42fcdda7f81bb5d`. C07 paused mid-execution by local usage limit; no current native visual acceptance claimed. Existing synthetic-only safeguards remain in force.
+Inspected baseline: Backend `317a15a5c70760b23ef6b09583c342c8f1af7544`, Web draft #36 `a26c54f3362f5b6cd9b78427c6770a297f029873`, Mobile draft #25 `4cefc9930daa4f454a2e0fe6d42fcdda7f81bb5d`. I1 foundation accepted with residuals; C07 compact normal-text physical subset accepted, full native qualification and Web C06 authenticated browser gaps remain. See Mobile #24 owner disposition https://github.com/HNU-Falcon-Devs/hnu-dash-mobile/issues/24#issuecomment-7400621054. Existing synthetic-only safeguards remain in force.
 
 ## Owner attendance-policy clarification — 2026-12-04 PHT
 
@@ -47,3 +47,8 @@ Decision record: https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#i
 Owner agrees that organization heads explicitly authorize settlement-recording officers; attendance assignment alone does not grant settlement authority. Owner reports partial payments are not normally practiced; S00 will scope MVP to full settlement only (no installments/partial-payment facility). Owner considers post-settlement overpayment resolution outside DASH: no refund, credit, transfer or payment-processing workflow. Preserve original attendance evidence, assessment and settlement history and authorized corrections; do not silently rewrite payment facts or falsely imply refunds occurred. Exact settlement unit (checkpoint/event/aggregate), correction and reversal mechanics, concurrent dispute/settlement consistency, authority and visibility boundaries remain for contract assessment. No implementation or release authorization. This supersedes S00's earlier partial-payment/overpayment-management suggestions.
 
 Decision record: https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7400920027
+
+
+## Post-I1 assessment
+
+See [S00 A0 architecture assessment](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7400966395) for source findings, proposed implementation slices and A1 acceptance targets. No new runtime contract or implementation authority.
