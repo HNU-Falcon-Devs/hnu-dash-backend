@@ -52,8 +52,7 @@ select throws_ok($test$select public.import_students('[
  {"student_id":"00013000","full_name":"","program_code":"BSIT","year_level":1}
 ]'::jsonb)$test$,'22023');
 select throws_ok($test$select public.bind_student_account(
- '22222222-2222-4222-8222-222222222222','00012345')$test$,
- '42501','retired admin binding cannot create an unverified link');
+ '22222222-2222-4222-8222-222222222222','00012345')$test$,'42501');
 select throws_ok($test$select public.bind_student_account(
  '44444444-4444-4444-8444-444444444444','00012346')$test$,'42501');
 -- A second organization's checkpoint provides a real RLS target for cross-scope edits.

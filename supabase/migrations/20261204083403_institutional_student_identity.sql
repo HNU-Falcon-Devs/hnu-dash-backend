@@ -38,8 +38,9 @@ revoke all on function identity_private.unique_auth_email(text,uuid)
 create function public.import_student_identities(rows jsonb)
 returns integer language plpgsql security definer set search_path = ''
 set lock_timeout = '250ms' as $$
-declare rec jsonb; sid text; n text; actor uuid := auth.uid(); seen_ids text[] := '{}';
-  seen_emails text[] := '{}'; total integer := 0; existing_email text;
+declare rec jsonb; sid text; n text; actor uuid := auth.uid();
+  seen_ids text[] := array[]::text[];
+  seen_emails text[] := array[]::text[]; total integer := 0; existing_email text;
 begin
   if not public.is_platform_admin() then
     raise exception 'Forbidden' using errcode='42501';

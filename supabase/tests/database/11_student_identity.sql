@@ -57,6 +57,30 @@ select is(public.import_students('[{"student_id":"00000003","full_name":"Four Fi
 reset role;
 select is((select institutional_email from public.students where student_id='00000003'),
  'student@hnu.edu.ph','four-field import cannot overwrite identity');
+set local role authenticated;
+select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000001',true);
+select is(public.import_student_identities('[{"student_id":"00000006","full_name":"Unconfirmed Roster","program_code":"BSIT","year_level":1,"institutional_email":"unconfirmed@hnu.edu.ph"}]'),1,
+ 'active roster entry may await email confirmation');
+reset role;
+insert into public.profiles(user_id,student_id) values
+ ('a1000000-0000-4000-8000-000000000006','00000003');
+set local role authenticated;
+select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000002',true);
+select is(public.onboard_student_identity()->>'status','not_linked',
+ 'student already linked to another account cannot be taken');
+select throws_ok($q$update public.students set full_name='Forgery' where student_id='00000003'$q$,'42501');
+select throws_ok($q$insert into public.profiles(user_id,student_id)
+ values('a1000000-0000-4000-8000-000000000002','00000002')$q$,'42501');
+reset role;
+delete from public.profiles where user_id='a1000000-0000-4000-8000-000000000006';
+insert into public.profiles(user_id,student_id)
+ values('a1000000-0000-4000-8000-000000000002','00000002');
+set local role authenticated;
+select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000002',true);
+select is(public.onboard_student_identity()->>'status','not_linked',
+ 'caller linked to another student cannot silently rebind');
+reset role;
+delete from public.profiles where user_id='a1000000-0000-4000-8000-000000000002';
 
 set local role authenticated;
 select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000002',true);
@@ -71,7 +95,7 @@ select is(jsonb_array_length(public.my_account_identity()->'organization_roles')
 
 select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000003',true);
 select is(public.onboard_student_identity()->>'status','not_linked','legacy link does not imply live binding');
-select is(public.my_account_identity()->'student',null::jsonb,'legacy mismatch cannot read student');
+select is(public.my_account_identity()->'student','null'::jsonb,'legacy mismatch cannot read student');
 select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000004',true);
 select is(public.onboard_student_identity()->>'status','not_linked','unconfirmed caller denied');
 select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000005',true);
@@ -86,7 +110,7 @@ insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_
 values ('a1000000-0000-4000-8000-000000000007','00000000-0000-0000-0000-000000000000','authenticated','authenticated','STUDENT@hnu.edu.ph',null,now(),now());
 set local role authenticated;
 select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000002',true);
-select is(public.my_account_identity()->'student',null::jsonb,
+select is(public.my_account_identity()->'student','null'::jsonb,
  'observed ambiguous Auth email denies linked read');
 select is(public.onboard_student_identity()->>'status','not_linked',
  'observed duplicate Auth email denies onboarding');
@@ -96,7 +120,7 @@ update auth.users set email='changed@hnu.edu.ph'
 where id='a1000000-0000-4000-8000-000000000002';
 set local role authenticated;
 select set_config('request.jwt.claim.sub','a1000000-0000-4000-8000-000000000002',true);
-select is(public.my_account_identity()->'student',null::jsonb,
+select is(public.my_account_identity()->'student','null'::jsonb,
  'Auth email change invalidates own linked read');
 select is(public.onboard_student_identity()->>'status','not_linked',
  'stale profile cannot silently rebind');
