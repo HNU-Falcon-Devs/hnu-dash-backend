@@ -68,6 +68,21 @@ const backdated=(a,o,email,offset)=>{
 if(mode==='a1b'){
  let phase='fixtures';
  try{
+   const barrier=async(sql)=>{
+     const p=spawn('docker',args,{stdio:['pipe','pipe','pipe']});let output='',closed=false;
+     p.stdout.on('data',d=>{output+=d.toString();});p.stderr.on('data',()=>{});
+     p.stdin.on('error',()=>{});p.on('close',()=>{closed=true;});
+     p.stdin.write(sql+'\n\\echo A1B_BARRIER_READY\n');
+     const until=Date.now()+5000;
+     while(!output.includes('A1B_BARRIER_READY')){
+       if(closed||Date.now()>until){p.kill('SIGTERM');throw Error('A1b barrier unavailable');}
+       await sleep(5);
+     }
+     return async()=>{p.stdin.end('rollback;\n\\q\n');const end=Date.now()+5000;
+       while(!closed&&Date.now()<end)await sleep(5);
+       if(!closed){p.kill('SIGTERM');throw Error('A1b barrier release failed');}
+     };
+   };
    const admin=await actor('a1b-admin',true),head=await actor('a1b-head'),staff=await actor('a1b-staff'),outside=await actor('a1b-outside'),unverified=await actor('a1b-unverified');
    const o=org(true),otherOrg=org(true),event=randomUUID(),otherEvent=randomUUID();
    db("insert into public.organization_memberships(organization_id,user_id,role,granted_by) values(:'o',:'h','leader',:'a'),(:'other',:'s','staff',:'a'); insert into public.events(id,organization_id,created_by,title,starts_at,ends_at) values(:'event',:'o',:'a','A1b synthetic event','2040-01-01','2040-01-02'),(:'other_event',:'other',:'a','A1b other event','2040-01-01','2040-01-02');",{o,h:head.id,s:staff.id,a:admin.id,other:otherOrg,event,other_event:otherEvent});
@@ -88,12 +103,20 @@ if(mode==='a1b'){
    }
    deny(await hp(otherOrg,staff.email),'A1b foreign org denied');
    deny(await hu(head,o,head.id,false,1),'A1b self update denied');
+   let release=await barrier("begin; select user_id from public.organization_memberships where organization_id='"+o+"'::uuid and user_id='"+head.id+"'::uuid for update;");
+   try{status(await hp(o,staff.email),'busy','A1b Head authority lock contention');}
+   finally{await release();}
    status(await hp(o,'invalid'),'invalid_input','A1b malformed email');
    const own=await hm(o,head.email);
    deny(await ha(head,own),'A1b self grant denied');
+   db("insert into public.organization_memberships(organization_id,user_id,role,granted_by) values(:'o',:'h','leader',:'a')",{o:otherOrg,h:head.id,a:admin.id});
    const staffIntent=await hm(o,staff.email);
    noSnapshot(out(await ha(head,{...staffIntent,p_organization_id:otherOrg}),'request_mismatch','A1b scoped intent'),'A1b scoped intent no disclosure');
    noSnapshot(out(await ha(head,{...staffIntent,p_email:outside.email}),'request_mismatch','A1b target binding'),'A1b target binding no disclosure');
+   release=await barrier("begin; select id from public.organizations where id='"+o+"'::uuid for update;");
+   try{noSnapshot(out(await ha(head,staffIntent),'busy','A1b org lock contention'),'A1b no receipt under org contention');}
+   finally{await release();}
+   check('A1b contention leaves target absent',count(o,staff.id)===0&&receipt(head.id,staffIntent.p_request_id)===0);
    noSnapshot(out(await assign(admin,{...prepare(o,staff.email,'staff'),p_request_id:staffIntent.p_request_id,p_intent_token:staffIntent.p_intent_token}),'invalid_input','A1b Head token cannot be admin token'),'A1b token partition');
    const granted=out(await ha(head,staffIntent),'assigned','A1b Head grant');
    check('A1b grant identity',granted.membership.user_id===staff.id&&granted.membership.role==='staff'&&granted.membership.revision==='1');
@@ -102,6 +125,10 @@ if(mode==='a1b'){
    const assignment=db("begin; select set_config('request.jwt.claim.sub',:'h',true); select public.assign_event_staff(:'e'::uuid,:'s'::uuid); commit;",{h:head.id,e:event,s:staff.id}).split('\n').filter(x=>/^[0-9a-f-]{36}$/.test(x)).at(-1);
    assert('legacy assignment ID',!!assignment);
    db("insert into public.event_staff(event_id,staff_user_id,assigned_by) values(:'e',:'s',:'a')",{e:otherEvent,s:staff.id,a:admin.id});
+   release=await barrier("begin; select user_id from public.organization_memberships where organization_id='"+o+"'::uuid and user_id='"+staff.id+"'::uuid for update;");
+   try{out(await hu(head,o,staff.id,false,1),'busy','A1b target lock contention');}
+   finally{await release();}
+   check('A1b contention rolls back membership and revocation',member(o,staff.id).active&&num("select count(*) from public.event_staff where id=:'id' and revoked_at is null",{id:assignment})===1);
    out(await hu(head,o,staff.id,false,1),'updated','A1b Head deactivation');
    check('A1b revocation attribution',num("select count(*) from public.event_staff where id=:'id' and revoked_by=:'h' and revoked_at is not null",{id:assignment,h:head.id})===1);
    check('A1b other org unaffected',num("select count(*) from public.event_staff where event_id=:'e' and revoked_at is null",{e:otherEvent})===1);
@@ -115,11 +142,23 @@ if(mode==='a1b'){
    out(await update(admin,o,head.id,'leader',true,2),'updated','A1b admin restores Head');
    noSnapshot(out(await ha(head,later),'request_mismatch','A1b prior tenure intent denied'),'A1b prior tenure no receipt');
    check('A1b no stale grant',count(o,outside.id)===0);
+   const expiredId=randomUUID();
+   const expiredToken=db("with x as(select floor(extract(epoch from clock_timestamp()))::bigint-301 i), k as(select * from membership_private.signing_keys where signing) select 'v2.'||k.audience||'.'||k.key_id||'.'||:'r'||'.'||x.i||'.'||(x.i+300)||'.'||(x.i+2592000)||'.3.'||encode(extensions.hmac(membership_private.head_canonical(:'h'::uuid,:'r'::uuid,:'o'::uuid,membership_private.valid_email(:'email'),k.key_id,k.audience,x.i,x.i+300,x.i+2592000,3),k.secret,'sha256'),'hex') from x,k",{h:head.id,r:expiredId,o,email:outside.email});
+   noSnapshot(out(await ha(head,{p_organization_id:o,p_email:outside.email,p_request_id:expiredId,p_intent_token:expiredToken}),'request_expired','A1b signed execution expiry'),'A1b expired no snapshot');
    phase='admin legacy revocation';
    const fresh=db("begin; select set_config('request.jwt.claim.sub',:'h',true); select public.assign_event_staff(:'e'::uuid,:'s'::uuid); commit;",{h:head.id,e:event,s:staff.id}).split('\n').filter(x=>/^[0-9a-f-]{36}$/.test(x)).at(-1);
    assert('fresh assignment ID',!!fresh&&fresh!==assignment);
    out(await update(admin,o,staff.id,'leader',true,3),'updated','A1b admin Staff role loss');
    check('A1b admin path revokes',num("select count(*) from public.event_staff where id=:'id' and revoked_by=:'a' and revoked_at is not null",{id:fresh,a:admin.id})===1);
+   phase='shared actor budget';
+   const dual=await actor('a1b-dual',true);
+   db("insert into public.organization_memberships(organization_id,user_id,role,granted_by) values(:'o',:'h','leader',:'a')",{o:otherOrg,h:dual.id,a:admin.id});
+   for(let i=0;i<5;i++)out(await assign(dual,{...prepare(otherOrg,outside.email,'staff'),p_request_id:randomUUID(),p_intent_token:'bad'}),'invalid_input','A1b shared admin admission');
+   for(let i=0;i<5;i++)out(await ha(dual,{p_organization_id:otherOrg,p_email:outside.email,p_request_id:randomUUID(),p_intent_token:'bad'}),'invalid_input','A1b shared Head admission');
+   out(await assign(dual,{...prepare(otherOrg,outside.email,'staff'),p_request_id:randomUUID(),p_intent_token:'bad'}),'rate_limited','A1b shared eleventh throttled');
+   db("update auth.users set email_confirmed_at=null where id=:'s'",{s:staff.id});
+   out(await hu(dual,otherOrg,staff.id,false,1),'updated','A1b target-unavailable pure deactivation at quota');
+   check('A1b shared budget capped',num("select count(*) from membership_private.operation_audit where actor_uid=:'a' and admitted",{a:dual.id})===10);
    console.log('A1B_RESULT '+JSON.stringify({status:'PASS',httpCalls:calls,syntheticOnly:true}));
  }catch(e){console.error('A1B_FAIL '+phase+': '+(e instanceof Error?e.message:'unknown'));process.exitCode=1;}
  process.exit();
