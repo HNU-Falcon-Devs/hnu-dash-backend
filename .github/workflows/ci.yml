@@ -79,6 +79,14 @@ jobs:
           python3 scripts/test_student_identity.py upgrade-seed
           npm run supabase -- migration up --local
           python3 scripts/test_student_identity.py upgrade-check
+      - name: Verify populated A1b authority upgrade
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          npm run supabase -- db reset --version 20261204083403
+          python3 scripts/test_a1b_regression.py upgrade-seed
+          npm run supabase -- migration up --local
+          python3 scripts/test_a1b_regression.py upgrade-check
       - name: Reset and lint database
         run: |
           npm run supabase -- db reset
@@ -139,6 +147,12 @@ jobs:
         run: |
           node --check scripts/test_student_identity_api.mjs
           node scripts/test_student_identity_api.mjs
+      - name: Verify A1b policy-2 revocation and assignment contention
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          npm run supabase -- db reset
+          python3 scripts/test_a1b_regression.py runtime
       - name: Stop local Supabase
         if: always()
         run: npm run supabase -- stop
