@@ -520,8 +520,12 @@ begin
       when admin_role then 'admin' else 'head' end,
     'checkpoints',(select coalesce(jsonb_agg(jsonb_build_object('checkpoint_id',c.id,
       'label',c.label,'direction',c.direction,'sort_order',c.sort_order,
-      'opens_at',c.opens_at,'closes_at',c.closes_at) order by c.sort_order,c.id),'[]'::jsonb)
-      from public.event_checkpoints c where c.event_id=ev.id),
+      'opens_at',c.opens_at,'closes_at',c.closes_at,
+      'regular_required',r.regular_required,'regular_rate_centavos',r.regular_rate_centavos,
+      'officer_required',r.officer_required,'officer_rate_centavos',r.officer_rate_centavos)
+      order by c.sort_order,c.id),'[]'::jsonb)
+      from public.event_checkpoints c join offline_b1_private.a2_checkpoint_rules r
+        on r.event_id=c.event_id and r.checkpoint_id=c.id where c.event_id=ev.id),
     'roster_count',case when ev.roster_frozen_at is null then null
       else (select count(*) from public.event_roster r where r.event_id=ev.id) end,
     'active_assignment_count',counts.active_assignment_count,
