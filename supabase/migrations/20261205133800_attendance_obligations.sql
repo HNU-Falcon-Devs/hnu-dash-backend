@@ -559,7 +559,7 @@ $$;
 -- Limits apply before participant×checkpoint expansion.
 create function offline_b1_private.a2_candidate(ev public.events)
 returns jsonb language plpgsql stable set search_path='' set timezone='UTC' as $$
-declare candidate jsonb; years smallint[];
+declare candidate jsonb;
 begin
   with config as materialized (
     select a.audience,offline_b1_private.a2_population_json(ev.organization_id) as population
@@ -569,25 +569,34 @@ begin
     from public.organization_memberships m
     where m.organization_id=ev.organization_id and m.active and m.role in ('leader','staff')
     order by m.user_id limit 10001
-  ), officer_rows as materialized (
+  ), member_identity as materialized (
     select m.user_id,m.role,m.revision,p.student_id as profile_student_id,
-      membership_private.valid_email(u.email) as email,s.student_id,
-      case when u.email_confirmed_at is null or membership_private.valid_email(u.email) is null
-        then 'unverified'
-        when (select count(*) from auth.users x
-          where membership_private.normalized(x.email)=membership_private.valid_email(u.email))<>1 then 'ambiguous_auth'
-        when s.student_id is null then 'no_active_roster_match'
-        when p.student_id is distinct from s.student_id then 'unlinked_or_conflicting_profile'
-        else 'resolved' end as resolution
+      membership_private.valid_email(u.email) as email,u.email_confirmed_at
     from member_rows m left join auth.users u on u.id=m.user_id
     left join public.profiles p on p.user_id=m.user_id
-    left join public.students s on s.institutional_email=membership_private.valid_email(u.email) and s.active
+    where (select count(*) from member_rows)<=10000
+  ), auth_counts as materialized (
+    -- Count all normalized matches, including unconfirmed accounts, in the
+    -- same statement snapshot; no per-officer full Auth table count.
+    select e.email,count(*) as n
+    from (select distinct i.email from member_identity i where i.email is not null) e
+    join auth.users x on membership_private.normalized(x.email)=e.email
+    group by e.email
+  ), officer_rows as materialized (
+    select m.user_id,m.role,m.revision,m.profile_student_id,m.email,s.student_id,
+      case when m.email_confirmed_at is null or m.email is null then 'unverified'
+        when coalesce(a.n,0)<>1 then 'ambiguous_auth'
+        when s.student_id is null then 'no_active_roster_match'
+        when m.profile_student_id is distinct from s.student_id then 'unlinked_or_conflicting_profile'
+        else 'resolved' end as resolution
+    from member_identity m left join auth_counts a on a.email=m.email
+    left join public.students s on s.institutional_email=m.email and s.active
   ), candidates as materialized (
     select s.student_id,s.full_name as student_name,s.program_code,s.year_level,
       case when o.user_id is null then 'regular' else 'officer' end as category
     from public.students s cross join config f
     left join officer_rows o on o.student_id=s.student_id and o.resolution='resolved'
-    where s.active and not exists(select 1 from officer_rows u where u.resolution<>'resolved' and (u.student_id=s.student_id or u.profile_student_id=s.student_id))
+    where (select count(*) from member_rows)<=10000 and s.active and not exists(select 1 from officer_rows u where u.resolution<>'resolved' and (u.student_id=s.student_id or u.profile_student_id=s.student_id))
       and f.population @> jsonb_build_array(jsonb_build_object('program_code',s.program_code,'year_level',s.year_level))
       and case when o.user_id is not null then
         f.audience->'officer'->>'mode'='all_eligible'
@@ -605,13 +614,14 @@ begin
   )
   select jsonb_build_object('event_id',ev.id,'organization_id',ev.organization_id,'title',ev.title,
     'starts_at',ev.starts_at,'ends_at',ev.ends_at,'audience',f.audience,'population',f.population,
+    'active_officer_count',(select count(*) from member_rows),
     'officers',(select coalesce(jsonb_agg(to_jsonb(o) order by o.user_id),'[]'::jsonb) from officer_rows o),
     'participants',(select coalesce(jsonb_agg(to_jsonb(c) order by c.student_id collate "C"),'[]'::jsonb) from candidates c),
     'checkpoints',(select coalesce(jsonb_agg(to_jsonb(c) order by c.sort_order,c.checkpoint_id),'[]'::jsonb) from rules c))
   into candidate from config f;
   if candidate is null then raise exception 'Obligation contract unavailable' using errcode='42501'; end if;
-  years:=offline_b1_private.a2_years(candidate->'audience',candidate->'population');
-  if jsonb_array_length(candidate->'officers')>10000 or jsonb_array_length(candidate->'participants')>10000
+  perform offline_b1_private.a2_years(candidate->'audience',candidate->'population');
+  if (candidate->>'active_officer_count')::bigint>10000 or jsonb_array_length(candidate->'participants')>10000
     or jsonb_array_length(candidate->'checkpoints')>64 then
     raise exception 'Obligation setup exceeds synthetic limits' using errcode='22023';
   end if;
@@ -847,7 +857,7 @@ $$;
 create or replace function offline_b1_private.guard_event()
 returns trigger language plpgsql security invoker set search_path=''
 as $$
-declare c record; f offline_b1_private.finalizations_v2%rowtype;
+declare c record; f record;
 begin
   if tg_op='UPDATE' then
     if new.policy_version is distinct from old.policy_version then

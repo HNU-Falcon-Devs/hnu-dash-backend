@@ -178,8 +178,24 @@ def runtime():
     # A1b permanently closed the assignment; explicit fresh period only.
     a = rpc(HEAD, f"public.assign_event_staff_v2('{e}','{STAFF}')")["assignment_id"]
     old = preview(e)
-    sql("update public.students set full_name='Synthetic changed' where student_id='A2-CI-PARTIAL';")
+    imported = [{"student_id":"A2-CI-PARTIAL","full_name":"Synthetic changed","program_code":"BSIT",
+                 "year_level":1,"institutional_email":"a2-ci-unregistered@hnu.edu.ph"}]
+    check("authoritative import", sql(b1.as_actor(ADMIN,
+        f"select public.import_student_identities({j(imported)});")).splitlines()[-1] == "1")
     denied(HEAD, freeze_expr(e,old["preview_token"]), "Stale obligation preview")
+    old = preview(e)
+    duplicate = uid(1,99)
+    sql(f"insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at) "
+        f"values('{duplicate}','00000000-0000-0000-0000-000000000000','authenticated','authenticated',"
+        "'A2-CI-STAFF@hnu.edu.ph',null,now(),now());")
+    ambiguous = preview(e)
+    check("duplicate normalized Auth identity blocks freeze",
+          ambiguous["unresolved_officer_count"] == 1 and not ambiguous["can_freeze"])
+    diag = rpc(HEAD, f"public.get_event_unresolved_officers_v2('{e}',{q(ambiguous['preview_token'])})")
+    check("diagnostic reports ambiguity without email",
+          diag["items"] == [{"user_id":STAFF,"reason":"ambiguous_auth"}])
+    denied(HEAD, freeze_expr(e,old["preview_token"]), "Stale obligation preview")
+    sql(f"delete from auth.users where id='{duplicate}';")
     old = preview(e)
     sql(f"update auth.users set email_confirmed_at=null where id='{STAFF}';")
     unresolved = preview(e)
