@@ -78,14 +78,14 @@ if(mode==='a1b'){
        if(closed||Date.now()>until){p.kill('SIGTERM');throw Error('A1b barrier unavailable');}
        await sleep(5);
      }
-     return async()=>{p.stdin.end('rollback;\n\\q\n');const end=Date.now()+5000;
+     return async(commit=false)=>{p.stdin.end((commit?'commit;':'rollback;')+'\n\\q\n');const end=Date.now()+5000;
        while(!closed&&Date.now()<end)await sleep(5);
        if(!closed){p.kill('SIGTERM');throw Error('A1b barrier release failed');}
      };
    };
    const admin=await actor('a1b-admin',true),head=await actor('a1b-head'),staff=await actor('a1b-staff'),outside=await actor('a1b-outside'),unverified=await actor('a1b-unverified');
-   const o=org(true),otherOrg=org(true),event=randomUUID(),otherEvent=randomUUID();
-   db("insert into public.organization_memberships(organization_id,user_id,role,granted_by) values(:'o',:'h','leader',:'a'),(:'other',:'s','staff',:'a'); insert into public.events(id,organization_id,created_by,title,starts_at,ends_at) values(:'event',:'o',:'a','A1b synthetic event','2040-01-01','2040-01-02'),(:'other_event',:'other',:'a','A1b other event','2040-01-01','2040-01-02');",{o,h:head.id,s:staff.id,a:admin.id,other:otherOrg,event,other_event:otherEvent});
+   const o=org(true),otherOrg=org(true),event=randomUUID(),raceEvent=randomUUID(),otherEvent=randomUUID();
+   db("insert into public.organization_memberships(organization_id,user_id,role,granted_by) values(:'o',:'h','leader',:'a'),(:'other',:'s','staff',:'a'); insert into public.events(id,organization_id,created_by,title,starts_at,ends_at) values(:'event',:'o',:'a','A1b synthetic event','2040-01-01','2040-01-02'),(:'race_event',:'o',:'a','A1b racing event','2040-01-01','2040-01-02'),(:'other_event',:'other',:'a','A1b other event','2040-01-01','2040-01-02');",{o,h:head.id,s:staff.id,a:admin.id,other:otherOrg,event,race_event:raceEvent,other_event:otherEvent});
    db("update auth.users set email_confirmed_at=null where id=:'u'",{u:unverified.id});
    if(num('select count(*) from membership_private.signing_keys where signing')===0)
      db("insert into membership_private.signing_keys(audience,secret,signing) values('synthetic-a1b',extensions.gen_random_bytes(32),true)");
@@ -129,8 +129,13 @@ if(mode==='a1b'){
    try{out(await hu(head,o,staff.id,false,1),'busy','A1b target lock contention');}
    finally{await release();}
    check('A1b contention rolls back membership and revocation',member(o,staff.id).active&&num("select count(*) from public.event_staff where id=:'id' and revoked_at is null",{id:assignment})===1);
+   release=await barrier("begin; select set_config('request.jwt.claim.sub','"+head.id+"',true); select public.assign_event_staff('"+raceEvent+"'::uuid,'"+staff.id+"'::uuid);");
+   try{out(await hu(head,o,staff.id,false,1),'busy','A1b competing assignment holds eligibility');}
+   finally{await release(true);}
+   check('A1b winning assignment committed before Staff loss',num("select count(*) from public.event_staff where event_id=:'e' and revoked_at is null",{e:raceEvent})===1);
    out(await hu(head,o,staff.id,false,1),'updated','A1b Head deactivation');
    check('A1b revocation attribution',num("select count(*) from public.event_staff where id=:'id' and revoked_by=:'h' and revoked_at is not null",{id:assignment,h:head.id})===1);
+   check('A1b competing period also permanently revoked',num("select count(*) from public.event_staff where event_id=:'e' and revoked_by=:'h' and revoked_at is not null",{e:raceEvent,h:head.id})===1);
    check('A1b other org unaffected',num("select count(*) from public.event_staff where event_id=:'e' and revoked_at is null",{e:otherEvent})===1);
    out(await hu(head,o,staff.id,true,2),'updated','A1b Head reactivation');
    check('A1b old period remains revoked',num("select count(*) from public.event_staff where id=:'id' and revoked_at is not null",{id:assignment})===1);
