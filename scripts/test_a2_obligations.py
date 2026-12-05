@@ -130,7 +130,7 @@ def prepare_expr(event, assignment, n):
     return f"public.prepare_offline_capture_v2('{event}','{assignment}','{uid(5,n)}')"
 
 
-def finish_evidence(event, cp1, cp2, prep, n, captures):
+def finish_evidence(event, cp1, cp2, prep, n, captures, unused_assignment=None):
     opened = rpc(HEAD, f"public.open_event_v2('{event}',false)")
     detail = rpc(HEAD, f"public.get_managed_event_obligations_v2('{event}')")
     windows = [{k:c[k] for k in ("checkpoint_id","opens_at","closes_at")} for c in detail["checkpoints"]]
@@ -153,20 +153,81 @@ def finish_evidence(event, cp1, cp2, prep, n, captures):
     complete = f"public.complete_offline_preparation_v2('{prep}',{len(captures)})"
     completion = rpc(STAFF, complete)
     b1.same_receipt(completion, rpc(STAFF, complete))
-    rpc(HEAD, f"public.seal_offline_uploads_v2('{event}',true,false,'synthetic seal')")
+    unused = int(unused_assignment is not None)
+    check("exact unused assignment count", sql(
+        f"select offline_b1_private.unused_assignments_v2('{event}');") == str(unused))
+    check("current preparation completed with exact durable count", sql(
+        f"select count(*)=1 from offline_b1_private.preparations p "
+        f"join offline_b1_private.accounting_v2 a on a.preparation_id=p.id "
+        f"join public.event_staff s on s.id=p.assignment_id "
+        f"where p.event_id='{event}' and p.id='{prep}' and s.revoked_at is null "
+        f"and a.disposition='completed' and a.uploaded_count={len(captures)} "
+        f"and a.declared_count={len(captures)};") == "t")
+    check("completion receipt counts", completion["disposition"] == "completed" and
+          completion["uploaded_count"] == completion["declared_count"] == len(captures))
+    if unused_assignment is not None:
+        check("original revoked unprepared assignment retained", sql(
+            f"select count(*)=1 from public.event_staff a where a.id='{unused_assignment}' "
+            f"and a.event_id='{event}' and a.staff_user_id='{STAFF}' and a.revoked_at is not null "
+            f"and not exists(select 1 from offline_b1_private.preparations p where p.assignment_id=a.id);") == "t")
+        denied(HEAD, f"public.seal_offline_uploads_v2('{event}',true,false,'synthetic seal')",
+               "Acknowledge unused assignments or no preparations")
+        check("denied seal created no receipt", sql(
+            f"select not exists(select 1 from public.offline_upload_seals where event_id='{event}');") == "t")
+    ack = str(bool(unused)).lower()
+    seal_reason = "synthetic revoked unused assignment" if unused else "synthetic seal"
+    seal_expr = f"public.seal_offline_uploads_v2('{event}',true,{ack},{q(seal_reason)})"
+    seal = rpc(HEAD, seal_expr)
+    b1.same_receipt(seal, rpc(HEAD, seal_expr))
+    check("seal receipt exact unused count and acknowledgement",
+          seal["unused_assignments"] == unused and seal["acknowledged_unused"] == bool(unused) and
+          seal["reason"] == seal_reason)
+    check("persisted seal acknowledgement", sql(
+        f"select count(*)=1 from offline_b1_private.seals_v2 where event_id='{event}' "
+        f"and unused_assignments={unused} and acknowledged_unused={ack} and reason={q(seal_reason)};") == "t")
     for capture, decision, _, _ in submissions:
         if decision == "approve":
             args = f"'synthetic_event_record','synthetic:a2-ci',{q(opened['opened_at'])}"
         else:
             args = "null,null,null"
         rpc(HEAD, f"public.review_offline_capture_v2('{event}','{capture}','{decision}','synthetic review',{args})")
-    rpc(HEAD, f"public.confirm_offline_reconciliation_v2('{event}',false,null)")
+    # Confirmation independently enforces the same unused-period evidence.
+    reason = "synthetic acknowledge revoked unused period" if unused else None
+    if unused:
+        denied(HEAD, f"public.confirm_offline_reconciliation_v2('{event}',false,null)",
+               "Missing preparations require explicit acknowledgement and reason")
+        denied(HEAD, f"public.confirm_offline_reconciliation_v2('{event}',true,null)",
+               "Missing preparations require explicit acknowledgement and reason")
+        check("denied confirmation created no receipt", sql(
+            f"select not exists(select 1 from offline_b1_private.confirmations_v2 where event_id='{event}');") == "t")
+    why = q(reason) if reason else "null"
+    confirm_expr = f"public.confirm_offline_reconciliation_v2('{event}',{ack},{why})"
+    confirmation = rpc(HEAD, confirm_expr)
+    b1.same_receipt(confirmation, rpc(HEAD, confirm_expr))
+    check("confirmation receipt exact unused count and acknowledgement",
+          confirmation["unused_assignments"] == unused and
+          confirmation["acknowledged_unused"] == bool(unused) and confirmation["reason"] == reason)
+    check("persisted confirmation acknowledgement", sql(
+        f"select count(*)=1 from offline_b1_private.confirmations_v2 where event_id='{event}' "
+        f"and unused_assignments={unused} and acknowledged_unused={ack} "
+        f"and reason is not distinct from {why};") == "t")
+    evidence = json.loads(sql(
+        "select coalesce(jsonb_agg(jsonb_build_object('capture_id',c.capture_id,"
+        "'preparation_id',c.preparation_id,'decision',r.decision) order by c.capture_id),'[]'::jsonb) "
+        "from offline_b1_private.claims_v2 c join offline_b1_private.reviews_v2 r "
+        f"on r.capture_id=c.capture_id where c.event_id='{event}';"))
+    check("original capture identities and review decisions preserved",
+          evidence == [{"capture_id":capture,"preparation_id":prep,"decision":decision}
+                       for capture,decision,_,_ in submissions])
     return submissions
 
 
 def runtime():
     actors()
     e, c1, c2, a, save = setup(1)
+    unused_assignment = a
+    denied(STAFF, prepare_expr(e,a,90), "Preparation requires frozen nonempty roster")
+    denied(HEAD, f"public.open_event_v2('{e}',true)", "Event requires a valid frozen nonempty roster")
     old = preview(e)
     check("mixed categories", old["regular_count"] == 3 and old["officer_count"] == 2)
     # Live membership changes are observed without any login.
@@ -177,6 +238,7 @@ def runtime():
         f"update public.organization_memberships set active=true where organization_id='{ORG}' and user_id='{STAFF}';")
     # A1b permanently closed the assignment; explicit fresh period only.
     a = rpc(HEAD, f"public.assign_event_staff_v2('{e}','{STAFF}')")["assignment_id"]
+    check("fresh assignment distinct from revoked period", a != unused_assignment)
     old = preview(e)
     imported = [{"student_id":"A2-CI-PARTIAL","full_name":"Synthetic changed","program_code":"BSIT",
                  "year_level":1,"institutional_email":"a2-ci-unregistered@hnu.edu.ph"}]
@@ -231,7 +293,7 @@ def runtime():
         ("A2-CI-PRESENT",c1,"approve"),("A2-CI-PRESENT",c2,"approve"),
         ("A2-CI-PARTIAL",c2,"approve"), # zero-rate required satisfied
     ]
-    submissions = finish_evidence(e,c1,c2,p["preparation_id"],1,captures)
+    submissions = finish_evidence(e,c1,c2,p["preparation_id"],1,captures,unused_assignment)
     final = f"public.finalize_event_obligations_v2('{e}')"
     denied(HEAD,f"public.finalize_event_v2('{e}')","Obligation contract unavailable")
     # Force a failure on one participant after the receipt/winner phase.
@@ -265,6 +327,10 @@ for each row execute function public.a2_ci_fail_record();
     check("optional winner visible and no optional assessment",
           any(x["student_id"]=="A2-CI-HEAD" and not x["required"] and
               x["final_receipt_id"] and x["missed_centavos"]==0 for x in coverage))
+    check("zero-rate required miss remains a missed obligation",
+          any(x["student_id"]=="A2-CI-ABSENT" and x["checkpoint_id"]==c2 and
+              x["required"] and x["rate_centavos"]==0 and x["final_receipt_id"] is None and
+              x["missed_centavos"]==0 for x in coverage))
     check("missed breakdown sums to record",
           all(sum(x["missed_centavos"] for x in coverage if x["student_id"]==k)==v["assessed_centavos"]
               for k,v in results.items()))
@@ -292,6 +358,61 @@ for each row execute function public.a2_ci_fail_record();
     check("excluded officers never fall back to regular",
           pv["officer_count"]==0 and pv["regular_count"]==4 and
           all(x["student_id"] not in ("A2-CI-HEAD","A2-CI-STAFF") for x in pv["items"]))
+
+    # Canonical hyphenated program via authoritative A1a import; select the
+    # Staff officer only, excluding the Head even within the regular audience.
+    hyphen = {"program_code":"BS-IT","year_level":2}
+    imported = [{"student_id":"A2-CI-HYPHEN","full_name":"Synthetic hyphen program",
+                 **hyphen,"institutional_email":"a2-ci-hyphen@hnu.edu.ph"}]
+    check("A1a import accepts hyphenated program", sql(b1.as_actor(ADMIN,
+        f"select public.import_student_identities({j(imported)});")).splitlines()[-1] == "1")
+    pop = POP + [hyphen]
+    population = rpc(ADMIN, f"public.set_organization_population_v2('{ORG}',{j(pop)})")
+    check("A2 population accepts canonical hyphenated code", hyphen in population["pairs"])
+    for invalid in ("B_IT","bs-it","B","A"*33):
+        denied(ADMIN, f"public.set_organization_population_v2('{ORG}',{j([{'program_code':invalid,'year_level':2}])})",
+               "Invalid program/year pair")
+    check("invalid population requests preserve configuration",
+          rpc(HEAD,f"public.get_organization_population_v2('{ORG}')")["pairs"] == population["pairs"])
+    selected = {"regular":{"mode":"selected","pairs":pop},
+                "officer":{"mode":"selected","pairs":[POP[0]]}}
+    e4,c5,c6,a4,save4 = setup(4,selected)
+    rpc(HEAD,save4(c5,"update","Morning IN",1,True,5000,True,9000))
+    pv = preview(e4)
+    expected_categories = {"A2-CI-PRESENT":"regular","A2-CI-PARTIAL":"regular",
+                           "A2-CI-ABSENT":"regular","A2-CI-EXCLUDED":"regular",
+                           "A2-CI-HYPHEN":"regular","A2-CI-STAFF":"officer"}
+    check("officer selected subset and hyphenated roster preview",
+          {x["student_id"]:x["category"] for x in pv["items"]} == expected_categories and
+          any(x["student_id"]=="A2-CI-HYPHEN" and x["program_code"]=="BS-IT" for x in pv["items"]))
+    frozen = rpc(HEAD,freeze_expr(e4,pv["preview_token"]))
+    roster = rpc(HEAD,f"public.get_event_roster_obligations_v2('{e4}')")["items"]
+    check("hyphenated program frozen with exclusive categories", frozen["roster_count"]==6 and
+          {x["student_id"]:x["category"] for x in roster} == expected_categories and
+          any(x["student_id"]=="A2-CI-HYPHEN" and x["program_code"]=="BS-IT" for x in roster))
+    denied(HEAD,save4(c5,"update","Morning IN",1,True,1,True,1),"unfrozen DRAFT")
+    p4 = rpc(STAFF,prepare_expr(e4,a4,4))
+    finish_evidence(e4,c5,c6,p4["preparation_id"],4,[("A2-CI-STAFF",c6,"approve")])
+    # Change live scope and officer membership after freeze, before finalization.
+    rpc(ADMIN,f"public.set_organization_population_v2('{ORG}',{j(POP)})")
+    sql(f"select set_config('request.jwt.claim.sub','{ADMIN}',false); "
+        f"update public.organization_memberships set active=false where organization_id='{ORG}' and user_id='{STAFF}';")
+    check("postfreeze scope and membership edits preserve roster",
+          rpc(HEAD,f"public.get_event_roster_obligations_v2('{e4}')")["items"]==roster)
+    rpc(HEAD,f"public.finalize_event_obligations_v2('{e4}')")
+    rs = rows(HEAD,f"public.get_event_finalized_results_obligations_v2('{e4}')")
+    check("same checkpoint distinct nonzero category rates and zero-rate miss",
+          {x["student_id"]:(x["category"],x["status"],x["required_checkpoint_count"],
+                            x["accepted_checkpoint_count"],x["assessed_centavos"]) for x in rs} ==
+          {student:(category,"ABSENT",1 if category=="officer" else 2,0,
+                    9000 if category=="officer" else 5000)
+           for student,category in expected_categories.items()})
+    cv = rows(HEAD,f"public.get_event_checkpoint_coverage_obligations_v2('{e4}')")
+    check("frozen per-category rate breakdown survives live changes",
+          {x["student_id"]:x["missed_centavos"] for x in cv if x["checkpoint_id"]==c5} ==
+          {student:9000 if category=="officer" else 5000 for student,category in expected_categories.items()} and
+          all(x["required"] and x["missed_centavos"]==0 and x["final_receipt_id"] is None
+              for x in cv if x["checkpoint_id"]==c6 and x["category"]=="regular"))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ create table offline_b1_private.a2_enabled_organizations (
 );
 create table offline_b1_private.a2_population (
   organization_id uuid not null references public.organizations(id) on delete restrict,
-  program_code text not null check(program_code ~ '^[A-Z0-9]{2,32}$'),
+  program_code text not null check(program_code ~ '^[A-Z0-9-]{2,32}$'),
   year_level smallint not null check(year_level between 1 and 6),
   primary key(organization_id,program_code,year_level)
 );
@@ -132,7 +132,7 @@ begin
     if jsonb_typeof(v) is distinct from 'object' then raise exception 'Invalid pair' using errcode='22023'; end if;
     if (select count(*) from jsonb_object_keys(v))<>2
       or jsonb_typeof(v->'program_code') is distinct from 'string'
-      or coalesce(v->>'program_code','') !~ '^[A-Z0-9]{2,32}$'
+      or coalesce(v->>'program_code','') !~ '^[A-Z0-9-]{2,32}$'
       or jsonb_typeof(v->'year_level') is distinct from 'number'
       or coalesce(v->>'year_level','') !~ '^[1-6]$' then
       raise exception 'Invalid program/year pair' using errcode='22023';
