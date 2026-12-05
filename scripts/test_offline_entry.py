@@ -29,11 +29,13 @@ def snapshot(entry=False):
     )
     if entry:
         relations += ("offline_b1_private.entry_enabled_organizations", "offline_b1_private.event_creation_receipts")
-    return {
+    result = {
         table: json.loads(sql(f"select coalesce(jsonb_agg(to_jsonb(x) order by "
                               f"to_jsonb(x)::text collate \"C\"),'[]'::jsonb) from {table} x;"))
         for table in relations
     }
+    b1.historical_record_fields(result['public.attendance_records'])
+    return result;
 
 
 def upgrade(mode):
