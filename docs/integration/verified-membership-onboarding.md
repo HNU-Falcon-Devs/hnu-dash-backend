@@ -2,6 +2,24 @@
 
 Authority: [Web #28 R1](https://github.com/HNU-Falcon-Devs/hnu-dash-web/issues/28#issuecomment-7210385744), [R2](https://github.com/HNU-Falcon-Devs/hnu-dash-web/issues/28#issuecomment-7210687447), [owner acceptance](https://github.com/HNU-Falcon-Devs/hnu-dash-web/issues/28#issuecomment-7210845535), [cryptographic prerequisite follow-up](https://github.com/HNU-Falcon-Devs/hnu-dash-web/issues/28#issuecomment-7215892871), [corrected prerequisite evidence](https://github.com/HNU-Falcon-Devs/hnu-dash-web/issues/28#issuecomment-7216515054). Backend owns this contract. **Synthetic development only; no institutional/production approval.**
 
+## Delegated Head Staff authority (A1b)
+
+Authority: [Backend #35](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/35). Three additional authenticated RPCs use the same response shapes, signing key, actor-wide 10/60s budget, audit table, verified target match and lock/time bounds as the administrator flow:
+
+| RPC | Arguments |
+| --- | --- |
+| `prepare_head_staff_assignment` | `p_organization_id uuid, p_email text` |
+| `assign_head_staff` | `p_organization_id uuid, p_email text, p_request_id uuid, p_intent_token text` |
+| `update_head_staff` | `p_organization_id uuid, p_user_id uuid, p_active boolean, p_expected_revision bigint` |
+
+Only the currently verified, active leader of the active organization can call these RPCs. The server derives the actor from Auth. Head assignment inserts ordinary Staff only and conflicts without overwriting an existing row. Head update toggles the active state of an existing Staff row with an exact revision; it cannot change a role. An inactive leader remains a protected leader row. Self and foreign-org operations are forbidden; an existing leader target receives no snapshot or role disclosure. Existing membership RLS supplies scoped leader reads, so no new listing RPC is needed. Admin-only RPC signatures and v1 tokens remain intact.
+
+Head prepare issues a `v2` token. Its HMAC input is the PG17 JSONB text array `["v2","head_assign",audience,key_uuid,actor_uuid,request_uuid,issued_at,execute_before,replay_before,org_uuid,normalized_email,"staff",head_membership_revision]`. Token fields are `v2.audience.key_uuid.request_uuid.issued_at.execute_before.replay_before.head_membership_revision.mac_hex`. The operation tag prevents admin/Head cross-use. Every execution and replay checks live Head/organization authority before target or receipt disclosure. The revision prevents an old intent or receipt from becoming usable after Head authority is lost and restored. An active Head can resolve an unknown transport outcome by replaying the same token before its replay deadline while that tenure remains current. Pure same-role Staff deactivation is quota exempt, but still requires current Head scope and matching target revision.
+
+Changing a membership out of active Staff revokes all its still-open `event_staff` periods in that organization in the same transaction. Restoring Staff from an inactive or non-Staff state also closes any old unrevoked periods before the restoration is committed. This covers admin and Head paths, including a preexisting stale period; installation does not rewrite history. `event_staff.id`, `assigned_by`, preparation/evidence and prior revocations remain. The revocation stores the current Auth actor and time and never affects another organization. Reactivation requires a new explicit event assignment before collection, under the existing event rules. Pending local evidence remains subject to the existing recovery and loss-accounting process; revocation does not imply upload. Concurrent assignment takes a membership share lock; the transition takes its update lock. Lock timeout/deadlock aborts the transition and its revocations together.
+
+The migration does not backfill or infer historical transitions. Preexisting inactive/non-Staff rows with unrevoked periods are closed only on a future return to Staff; operators must decide separately whether historical stale periods need a bounded backfill. No production key or deployment is authorized by this contract.
+
 ## Public RPCs
 
 Use authenticated Supabase PostgREST POST requests (never a service key). All inputs required, no defaults. Verified current platform admin only; generic 42501 denial. Unknown/malformed API type coercion can fail before entry. Unexpected errors/transport loss mean outcome unknown; do not display raw DB errors. Normal domain outcomes are HTTP 200; inspect status.
