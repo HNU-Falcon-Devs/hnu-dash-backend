@@ -125,6 +125,10 @@ jobs:
         env:
           HNU_DASH_ISOLATED_TEST_DB: '1'
         run: node scripts/test_verified_membership.mjs
+      - name: Verify delegated Head authority with Auth-issued sessions
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: node scripts/test_verified_membership.mjs a1b
       - name: Verify student identity lock races
         env:
           HNU_DASH_ISOLATED_TEST_DB: '1'

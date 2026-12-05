@@ -144,15 +144,15 @@ select is(public.update_org_member('31000000-0000-4000-8000-000000000001','21000
 reset role;
 set local role authenticated;
 select set_config('request.jwt.claim.sub','21000000-0000-4000-8000-000000000002',true);
-select ok(public.revoke_event_staff(
-  (select id from public.event_staff where event_id='41000000-0000-4000-8000-000000000001' and revoked_at is null)
-) is not null,'Leader revokes Staff assignment');
+select is((select count(*)::int from public.event_staff
+ where event_id='41000000-0000-4000-8000-000000000001' and revoked_at is not null),1,
+ 'membership deactivation permanently revoked the old assignment');
 select is((select count(*)::int from public.event_staff
  where event_id='41000000-0000-4000-8000-000000000001' and revoked_at is null),0,
  'revocation leaves no active assignment');
 select is((select count(*)::int from public.event_staff
- where event_id='41000000-0000-4000-8000-000000000001' and revoked_by='21000000-0000-4000-8000-000000000002' and revoked_at is not null),1,
- 'revocation preserves actor and time');
+ where event_id='41000000-0000-4000-8000-000000000001' and revoked_by='21000000-0000-4000-8000-000000000001' and revoked_at is not null),1,
+ 'membership revocation preserves admin actor and time');
 select throws_ok($test$select public.revoke_event_staff(
  (select id from public.event_staff where event_id='41000000-0000-4000-8000-000000000001' and revoked_at is not null limit 1)
 )$test$,'55000');
