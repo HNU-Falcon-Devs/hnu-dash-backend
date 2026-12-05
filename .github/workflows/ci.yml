@@ -87,6 +87,15 @@ jobs:
           python3 scripts/test_a1b_regression.py upgrade-seed
           npm run supabase -- migration up --local
           python3 scripts/test_a1b_regression.py upgrade-check
+      - name: Verify populated A1b survives A2 upgrade
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          python3 -m py_compile scripts/test_a2_obligations.py
+          npm run supabase -- db reset --version 20261205120000
+          python3 scripts/test_a2_obligations.py upgrade-seed
+          npm run supabase -- migration up --local
+          python3 scripts/test_a2_obligations.py upgrade-check
       - name: Reset and lint database
         run: |
           npm run supabase -- db reset
@@ -153,6 +162,12 @@ jobs:
         run: |
           npm run supabase -- db reset
           python3 scripts/test_a1b_regression.py runtime
+      - name: Verify A2 obligations, parent-lock races and finalization
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          npm run supabase -- db reset
+          python3 scripts/test_a2_obligations.py runtime
       - name: Stop local Supabase
         if: always()
         run: npm run supabase -- stop
