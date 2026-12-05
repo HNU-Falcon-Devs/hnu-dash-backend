@@ -123,7 +123,18 @@ def snapshot():
         where = f"organization_id='{ORG}'" if key == "organization_id" else (
             f"event_id in (select id from public.events where organization_id='{ORG}')")
         fields.append(f"'{name}',(select coalesce(jsonb_agg({expr} order by {order}),'[]'::jsonb) from {table} x where {where})")
-    return json_response(sql("select jsonb_build_object(" + ",".join(fields) + ");"))
+    data = json_response(sql("select jsonb_build_object(" + ",".join(fields) + ");"))
+    historical_record_fields(data["records"])
+    return data
+
+
+def historical_record_fields(records):
+    # Old upgrade fixtures exercise only historical events. New fields must
+    # have their exact historical defaults before comparing original fields.
+    for record in records:
+        if "obligation_version" in record or "assessed_centavos" in record:
+            assert record["obligation_version"] == 1 and record["assessed_centavos"] is None, record
+            del record["obligation_version"], record["assessed_centavos"]
 
 
 def same_receipt(original, replay):
