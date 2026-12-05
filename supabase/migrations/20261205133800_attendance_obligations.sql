@@ -935,7 +935,7 @@ as $$
 declare a2 boolean; counts record; canonical_count bigint;
 begin
   a2:=offline_b1_private.is_a2(new.event_id);
-  if new.obligation_version is distinct from case when a2 then 2 else 1 end then
+  if new.obligation_version is distinct from (case when a2 then 2 else 1 end) then
     raise exception 'Obligation record version mismatch' using errcode='55000';
   end if;
   if a2 then
