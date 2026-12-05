@@ -51,11 +51,10 @@ select throws_ok($test$select public.import_students('[
  {"student_id":"00012999","full_name":"Should roll back","program_code":"BSIT","year_level":1},
  {"student_id":"00013000","full_name":"","program_code":"BSIT","year_level":1}
 ]'::jsonb)$test$,'22023');
-select lives_ok($test$select public.bind_student_account(
- '22222222-2222-4222-8222-222222222222','00012345')$test$,
- 'admin explicitly binds a verified student account');
 select throws_ok($test$select public.bind_student_account(
- '44444444-4444-4444-8444-444444444444','00012346')$test$,'22023');
+ '22222222-2222-4222-8222-222222222222','00012345')$test$,'42501');
+select throws_ok($test$select public.bind_student_account(
+ '44444444-4444-4444-8444-444444444444','00012346')$test$,'42501');
 -- A second organization's checkpoint provides a real RLS target for cross-scope edits.
 select lives_ok($test$insert into public.event_checkpoints
  (event_id,label,direction,opens_at,closes_at)
@@ -66,8 +65,8 @@ $test$, 'admin can create the other organization checkpoint');
 reset role;
 select is((select count(*)::int from public.students),2,
  'failed import rolls back all its earlier rows');
-select is((select student_id from public.profiles where user_id='22222222-2222-4222-8222-222222222222'),
- '00012345','student account binding preserves string ID');
+select is((select count(*)::int from public.profiles),
+ 0,'retired binding creates no profile');
 
 set local role authenticated;
 do $$ begin perform set_config('request.jwt.claim.sub','22222222-2222-4222-8222-222222222222',true); end $$;
