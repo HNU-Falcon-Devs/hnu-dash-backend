@@ -224,7 +224,7 @@ returns jsonb language sql stable set search_path='' set timezone='UTC' as $$
 $$;
 create function public.create_event_obligations_v2(p_organization_id uuid,p_request_id uuid,p_title text,
   p_starts_at timestamptz,p_ends_at timestamptz,p_audience jsonb)
-returns jsonb language plpgsql security definer set search_path='' set timezone='UTC' set lock_timeout='250ms' as $
+returns jsonb language plpgsql security definer set search_path='' set timezone='UTC' set lock_timeout='250ms' as $$
 declare actor uuid:=auth.uid(); years smallint[]; payload jsonb; audience jsonb;
   receipt offline_b1_private.event_creation_receipts%rowtype;
   ev public.events%rowtype; replay boolean:=false;
@@ -273,7 +273,7 @@ end;
 $$;
 create function public.update_draft_event_obligations_v2(p_event_id uuid,p_title text,p_starts_at timestamptz,
   p_ends_at timestamptz,p_audience jsonb)
-returns jsonb language plpgsql security definer set search_path='' set timezone='UTC' set lock_timeout='250ms' as $
+returns jsonb language plpgsql security definer set search_path='' set timezone='UTC' set lock_timeout='250ms' as $$
 declare ev public.events%rowtype; years smallint[]; normalized_audience jsonb;
 begin
   ev:=offline_b1_private.entry_manager_event(p_event_id,true);
@@ -294,7 +294,7 @@ $$;
 create function public.save_event_checkpoint_obligations_v2(p_event_id uuid,p_checkpoint_id uuid,p_mode text,
   p_label text,p_direction text,p_opens_at timestamptz,p_closes_at timestamptz,p_sort_order integer,p_regular_required boolean,p_regular_rate_centavos integer,
   p_officer_required boolean,p_officer_rate_centavos integer)
-returns jsonb language plpgsql security definer set search_path='' set timezone='UTC' set lock_timeout='250ms' as $
+returns jsonb language plpgsql security definer set search_path='' set timezone='UTC' set lock_timeout='250ms' as $$
 declare ev public.events%rowtype; c public.event_checkpoints%rowtype;
 begin
   ev:=offline_b1_private.entry_manager_event(p_event_id,true);
