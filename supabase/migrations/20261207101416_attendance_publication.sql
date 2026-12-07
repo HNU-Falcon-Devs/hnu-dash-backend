@@ -323,6 +323,9 @@ create function public.list_my_published_attendance_v1(p_limit integer default 1
 returns jsonb language plpgsql stable security definer set search_path='' set timezone='UTC' as $$
 declare result jsonb;
 begin
+  if current_setting('transaction_isolation')<>'read committed' then
+    raise exception 'Unsupported transaction isolation' using errcode='55000';
+  end if;
   if p_limit is null or p_limit not between 1 and 100 or p_offset is null or p_offset<0 then
     raise exception 'Invalid publication page' using errcode='22023';
   end if;
@@ -343,6 +346,9 @@ create function public.get_my_published_attendance_v1(p_event_id uuid)
 returns jsonb language plpgsql stable security definer set search_path='' set timezone='UTC' as $$
 declare result jsonb;
 begin
+  if current_setting('transaction_isolation')<>'read committed' then
+    raise exception 'Unsupported transaction isolation' using errcode='55000';
+  end if;
   with caller as materialized (select offline_b1_private.a4_current_student() as sid),
   own as materialized (
     select r.* from offline_b1_private.a4_original_results r cross join caller c

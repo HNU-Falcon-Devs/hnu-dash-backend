@@ -44,9 +44,13 @@ def snapshot():
         "public.events", "public.event_checkpoints", "public.event_roster",
         "public.event_staff", "public.attendance_scans", "public.attendance_records",
         "public.students", "public.profiles", "public.organization_memberships",
+        "public.offline_preparations", "public.offline_capture_claims",
+        "public.offline_upload_seals", "public.offline_preparation_accounting",
+        "public.offline_claim_reviews", "public.offline_reconciliation_confirmations",
         *[PRIV+t for t in ("event_creation_receipts", "a2_enabled_organizations",
             "a2_population", "a2_events", "a2_checkpoint_rules", "a2_participants",
-            "a2_obligations", "preparations", "claims_v2", "accounting_v2",
+            "a2_obligations", "entry_enabled_organizations", "closures", "effective_windows",
+            "deadline_extensions", "preparations", "claims_v2", "accounting_v2",
             "seals_v2", "reviews_v2", "confirmations_v2", "finalizations_v2")]
     ]
     return {t:json.loads(sql(f"select coalesce(jsonb_agg(to_jsonb(x) order by "
@@ -58,6 +62,12 @@ def upgrade(mode):
     path = Path(os.environ["RUNNER_TEMP"]) / "a4-publication-upgrade.json"
     if mode == "upgrade-seed":
         check("exact 17 migration baseline", sql("select count(*) from supabase_migrations.schema_migrations;") == "17")
+        # Seed actual legacy/B1/B2 receipts first, using the existing regression.
+        # Its historical-record assertion runs before creating any A2 rows.
+        a2.entry.upgrade("correction-seed")
+        legacy_path = Path(os.environ["RUNNER_TEMP"]) / "hnu-dash-entry-correction-snapshot.json"
+        legacy = json.loads(legacy_path.read_text())["replays"]
+        legacy_path.unlink()
         a2.actors()
         # Historical DRAFT and fully finalized A2 rows. No publication migration yet.
         draft, *_ = a2.setup(81)
@@ -66,7 +76,8 @@ def upgrade(mode):
         final = rpc(HEAD,f"public.finalize_event_obligations_v2('{event}')")
         expressions = [creation(draft), creation(event)]
         path.write_text(json.dumps(dict(snapshot=snapshot(), draft=draft, event=event,
-                                        final=final, creates=[(x,rpc(HEAD,x)) for x in expressions])))
+                                        final=final, legacy=legacy,
+                                        creates=[(x,rpc(HEAD,x)) for x in expressions])))
     else:
         before = json.loads(path.read_text())
         check("exact populated A2 upgrade unchanged", snapshot() == before["snapshot"])
@@ -81,7 +92,13 @@ def upgrade(mode):
         check("historical DRAFT and finalization replay never enroll", sql(
             f"select not exists(select 1 from {PRIV}a4_event_config) and "
             f"not exists(select 1 from {PRIV}a4_publications);")=="t")
-        check("historical replay preserves original A2 rows", snapshot()==before["snapshot"])
+        for actor,expr,receipt in before["legacy"]:
+            b1.same_receipt(receipt,rpc(actor,expr))
+        check("legacy wire fields unchanged",set(rows(b1.HEAD,f"jsonb_agg(to_jsonb(x)) from public.get_event_finalized_results(\'{b1.E(103)}\') x")[0])=={
+            "event_id","student_id","status","required_checkpoint_count","accepted_checkpoint_count","finalized_at","finalized_by"})
+        check("B2 wire fields unchanged",set(rows(a2.entry.b2.HEAD,f"public.get_event_finalized_results_v2(\'{a2.entry.b2.E(2)}\')")[0])=={
+            "event_id","student_id","status","required_checkpoint_count","accepted_checkpoint_count"})
+        check("historical replay preserves original rows", snapshot()==before["snapshot"])
         path.unlink()
 
 
@@ -119,6 +136,14 @@ def runtime():
     identity(unknown,"a4-ci-unlinked@hnu.edu.ph")
     identity(foreign,"a4-ci-foreign@hnu.edu.ph")
     check("valid empty differs from unavailable",own_list(empty)==[])
+    for expr in ("public.list_my_published_attendance_v1()",detail(a2.uid(9,99))):
+        try:
+            sql(f"begin isolation level repeatable read; set local role authenticated; "
+                f"select set_config(\'request.jwt.claim.sub\',\'{empty}\',true); select {expr}; commit;")
+        except AssertionError as exc:
+            check("stale transaction snapshots denied","Unsupported transaction isolation" in str(exc))
+        else:
+            raise AssertionError("Unsupported isolation unexpectedly allowed")
     for actor in (unknown,ADMIN,foreign):
         denied(actor,"public.list_my_published_attendance_v1()",UNAVAILABLE)
     for limit,offset in ((0,0),(101,0),(1,-1),("null",0),(1,"null")):
@@ -206,6 +231,15 @@ for each row execute function public.a4_ci_fail_publication();
         f"select count(*)=1 and bool_and(p.published_at=f.finalized_at and "
         f"extract(epoch from p.dispute_deadline-p.published_at)=2592000 and p.grace_days=30) "
         f"from {PRIV}a4_publications p join {PRIV}finalizations_v2 f using(event_id) where p.event_id='{event}';")=="t")
+    # Direct privileged mutations also hit the immutable receipt guard.
+    for statement in (f"update {PRIV}a4_publications set published_at=published_at where event_id=\'{event}\';",
+                      f"delete from {PRIV}a4_publications where event_id=\'{event}\';"):
+        try:
+            sql(statement)
+        except AssertionError as exc:
+            check("original publication mutation denied","Original publication immutable" in str(exc))
+        else:
+            raise AssertionError("Original publication mutation unexpectedly allowed")
     finish(second,d1,d2,da,4,[("A2-CI-HEAD",d1,"approve")])
     rpc(HEAD,f"public.finalize_event_obligations_v2('{second}')")
     check("7 elapsed day exact deadline",sql(
