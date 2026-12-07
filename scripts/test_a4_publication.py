@@ -120,7 +120,7 @@ def own_list(actor, limit=100, offset=0):
 
 def identity(uid, email, sid=None):
     sql(f"insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at) "
-        f"values('{uid}','00000000-0000-0000-0000-000000000000','authenticated','authenticated',{q(email)},now(),now());")
+        f"values('{uid}','00000000-0000-0000-0000-000000000000','authenticated','authenticated',{q(email)},now(),now(),now());")
     if sid:
         # Privileged disposable roster fixture; onboarding remains real RPC.
         sql(f"update public.students set institutional_email={q(email)} where student_id={q(sid)};")
