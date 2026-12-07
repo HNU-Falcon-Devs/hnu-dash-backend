@@ -148,13 +148,15 @@ def listing(event,limit=100,offset=0):
 def review_detail(event,dispute):
     return f"public.get_event_dispute_v1('{event}','{dispute}')"
 
-def blocked(label,actor,expr,other,contender_expr):
+def blocked(label,actor,expr,other,contender_expr,during_hold=None):
     first=b1.session(label+"-first",actor,expr,True)
     second=None
     try:
         b1.barrier(label+"-first",False)
         second=b1.session(label+"-second",other,contender_expr)
         b1.result(second,"lock timeout")
+        if during_hold is not None:
+            during_hold()
         out=b1.result(first)
         check(label+" competing transaction blocked",True)
         return out
@@ -493,6 +495,14 @@ def r2_admin_boundaries(event,second,hid,did,mid):
     sql(f"update auth.users set email_confirmed_at=null where id='{HEAD}';")
     admin_denied()
     sql(f"update auth.users set email_confirmed_at=now() where id='{HEAD}';")
+    # Verified Auth without an A1a link is an unresolved reviewer, never
+    # a verified conflict. Synthetic membership fixture only.
+    sql(f"insert into public.organization_memberships(organization_id,user_id,role,granted_by) "
+        f"values('{ORG}','{NONSTUDENT}','leader','{ADMIN}');")
+    try:
+        admin_denied()
+    finally:
+        sql(f"delete from public.organization_memberships where organization_id='{ORG}' and user_id='{NONSTUDENT}';")
     sql(f"update auth.users set email_confirmed_at=null where id='{ADMIN}';")
     admin_denied()
     sql(f"update auth.users set email_confirmed_at=now() where id='{ADMIN}';")
@@ -521,8 +531,16 @@ def r2_admin_boundaries(event,second,hid,did,mid):
             ADMIN,conflict)
     admin_denied()
     rpc(HEAD,grant(False,9,102,membership=7,head=5))
+    def membership_contender():
+        # The A1b Admin deactivation path may skip the organization lock;
+        # the proof must also hold the existing membership row lock.
+        result=rpc(ADMIN,f"public.update_org_member('{ORG}','{HEAD}','leader',false,5)")
+        check("conflict proof fences concurrent Admin membership deactivation",result["status"]=="busy")
+        check("Head membership unchanged under held conflict proof",
+              sql(f"select active and revision=5 from public.organization_memberships "
+                  f"where organization_id='{ORG}' and user_id='{HEAD}';")=="t")
     first=blocked("admin-conflict-first",ADMIN,conflict,
-                  HEAD,grant(True,10,103,membership=7,head=5))
+                  HEAD,grant(True,10,103,membership=7,head=5),membership_contender)
     check("conflict path recorded at first-instance revision",
           first["revision"]==2 and first["status"]=="REJECTED"
           and first["authority"]=="admin" and not first["escalation"])
