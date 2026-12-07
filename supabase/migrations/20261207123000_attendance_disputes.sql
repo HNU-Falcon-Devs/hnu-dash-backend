@@ -64,7 +64,7 @@ create trigger a42_decisions_immutable before update or delete or truncate on of
 -- Defense in depth for private inserts: original eligibility and valid chain.
 -- RPCs still own live authority, the server admission clock and replay.
 create function offline_b1_private.a42_dispute_insert_guard() returns trigger
-language plpgsql set search_path='' as $
+language plpgsql set search_path='' as $$
 begin
   if not exists(select 1 from offline_b1_private.a4_publications p
     join offline_b1_private.a2_obligations o on o.event_id=p.event_id
@@ -79,11 +79,11 @@ begin
   end if;
   return new;
 end;
-$;
+$$;
 create trigger a42_dispute_insert_guard before insert on offline_b1_private.a42_disputes
   for each row execute function offline_b1_private.a42_dispute_insert_guard();
 create function offline_b1_private.a42_decision_insert_guard() returns trigger
-language plpgsql set search_path='' as $
+language plpgsql set search_path='' as $$
 begin
   if not exists(select 1 from offline_b1_private.a42_disputes d where d.dispute_id=new.dispute_id
       and d.student_id<>new.reviewer_student_id and d.actor_id<>new.actor_id)
@@ -93,7 +93,7 @@ begin
   end if;
   return new;
 end;
-$;
+$$;
 create trigger a42_decision_insert_guard before insert on offline_b1_private.a42_decisions
   for each row execute function offline_b1_private.a42_decision_insert_guard();
 
