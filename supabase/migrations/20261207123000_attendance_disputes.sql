@@ -229,8 +229,9 @@ begin
   end if;
   -- Non-authoritative admission filter avoids locking a foreign organization.
   if uid is null or uid=p_user_id or offline_b1_private.a42_verified_email(uid) is null
-    or not exists(select 1 from public.organization_memberships m join public.organizations o on o.id=m.organization_id
-      where m.organization_id=p_organization_id and m.user_id=uid and m.active and m.role='leader' and o.active) then
+    or not exists(select 1 from public.organization_memberships head_member join public.organizations o on o.id=head_member.organization_id
+      where head_member.organization_id=p_organization_id and head_member.user_id=uid
+        and head_member.active and head_member.role='leader' and o.active) then
     raise exception 'Dispute unavailable' using errcode='42501';
   end if;
   perform 1 from public.organizations o where o.id=p_organization_id and o.active for update;
@@ -359,10 +360,10 @@ begin
   end if;
   perform offline_b1_private.a42_read_committed();
   if not exists(select 1 from public.events e join offline_b1_private.a4_publications p on p.event_id=e.id
-    join offline_b1_private.a42_disputes d on d.event_id=e.id and d.dispute_id=p_dispute_id
+    join offline_b1_private.a42_disputes candidate_dispute on candidate_dispute.event_id=e.id and candidate_dispute.dispute_id=p_dispute_id
     where e.id=p_event_id and e.state='FINALIZED'
       and offline_b1_private.a42_authority(e.organization_id,uid) is not null
-      and d.student_id<>offline_b1_private.a42_identity(uid) and d.actor_id<>uid) then
+      and candidate_dispute.student_id<>offline_b1_private.a42_identity(uid) and candidate_dispute.actor_id<>uid) then
     raise exception 'Dispute unavailable' using errcode='42501';
   end if;
   ev:=offline_b1_private.a42_event_lock(p_event_id);

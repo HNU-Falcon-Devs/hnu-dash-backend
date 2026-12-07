@@ -4,12 +4,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import re
 import sys
 
 import test_a4_publication as a4
 
 a2, b1 = a4.a2, a4.b1
-sql, rpc, rows, q, denied = a4.sql, a4.rpc, a4.rows, a4.q, a4.denied
+sql, rpc, rows, q = a4.sql, a4.rpc, a4.rows, a4.q
 HEAD, ADMIN, STAFF, ORG = a4.HEAD, a4.ADMIN, a4.STAFF, a4.ORG
 P = "offline_b1_private."
 REGULAR, ABSENT, EMPTY, PRESENT, DELEGATE, NONSTUDENT = [a2.uid(1,n) for n in range(10,16)]
@@ -18,6 +19,40 @@ UNAVAILABLE = "Dispute unavailable"
 def check(label, condition):
     assert condition, label
     print("A42_PASS " + label, flush=True)
+
+# Match the precise domain error, not just a failed process. Never print
+# SQL, Auth identifiers, returned rows, stderr context or unexpected data.
+DENIAL_CODES = {
+    UNAVAILABLE: "42501",
+    "Invalid dispute request": "22023",
+    "Invalid dispute page": "22023",
+    "Stale review grant": "55000",
+    "Stale review authority": "55000",
+    "Stale dispute decision": "55000",
+    "Dispute deadline elapsed": "55000",
+    "Dispute request conflicts": "23505",
+    "Dispute already submitted": "23505",
+    "A42 synthetic failure": "P0001",
+}
+
+def denied(actor, expr, message):
+    expected_code = DENIAL_CODES[message]
+    p = subprocess.run(b1.PSQL + ["-v", "VERBOSITY=verbose"],
+                       input=b1.as_actor(actor, "select " + expr + ";"),
+                       text=True, capture_output=True, timeout=30)
+    match = re.search(r"(?m)^ERROR:[ \t]+([0-9A-Z]{5}):[ \t]*([^\r\n]*)", p.stderr)
+    code, primary = match.groups() if match else ("missing", "")
+    # Allow only fixed domain text and the shape of a known SQL name-resolution
+    # error. Unexpected primary text may include input data; redact it.
+    if primary in DENIAL_CODES:
+        safe_message = primary
+    elif code == "42702":
+        safe_message = "ambiguous column reference (identifier redacted)"
+    else:
+        safe_message = "[redacted unexpected primary message]" if primary else "[no primary error]"
+    check(f"denial expected={expected_code}/{message}; exit={p.returncode}; "
+          f"actual={code}/{safe_message}",
+          p.returncode != 0 and code == expected_code and primary == message)
 
 def setup_actors():
     a2.actors()
@@ -207,9 +242,11 @@ def runtime():
     denied(HEAD,listing(a2.uid(9,99)),UNAVAILABLE)
     denied(STAFF,get_grant(),UNAVAILABLE)
     denied(ADMIN,grant(True,0,1),UNAVAILABLE)
+    check("Admin without scoped Head cannot persist grant history",no_new_rows())
     denied(STAFF,grant(True,0,1),UNAVAILABLE)
     denied(HEAD,grant(True,0,1,org=a2.OTHER),UNAVAILABLE)
     denied(HEAD,grant(True,0,1,target=HEAD),UNAVAILABLE)
+    check("all unauthorized grant attempts leave history empty",no_new_rows())
     check("head gets initial guarded revisions",rpc(HEAD,get_grant())==dict(organization_id=ORG,user_id=DELEGATE,head_revision="1",membership_revision="1",revision="0",active=False))
     g=rpc(HEAD,grant(True,0,1))
     b1.same_receipt(g,rpc(HEAD,grant(True,0,1)))
@@ -217,6 +254,7 @@ def runtime():
     check("grant revision and authority",g["revision"]=="1" and rpc(DELEGATE,listing(event))["authority_token"]=="delegate:1:1")
     check("grant does not assign scanner",sql(f"select not exists(select 1 from public.event_staff where staff_user_id='{DELEGATE}');")=="t")
     denied(DELEGATE,grant(True,0,1,target=STAFF),UNAVAILABLE)
+    check("onward delegation denial leaves only authorized grant",sql(f"select count(*) from {P}a42_review_grants;")=="1")
 
     for actor,ev,cp in ((REGULAR,event,c2),(PRESENT,event,c1),(HEAD,event,c1),(EMPTY,event,c1),(REGULAR,old,oc1),(REGULAR,a2.uid(9,99),c1),(NONSTUDENT,event,c1)):
         denied(actor,submit(ev,cp,1),UNAVAILABLE)
