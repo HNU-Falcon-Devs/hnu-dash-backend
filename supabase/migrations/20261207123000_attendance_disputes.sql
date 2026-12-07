@@ -227,6 +227,12 @@ begin
     or p_expected_revision is null or p_expected_revision<0 then
     raise exception 'Invalid review grant' using errcode='22023';
   end if;
+  -- Non-authoritative admission filter avoids locking a foreign organization.
+  if uid is null or uid=p_user_id or offline_b1_private.a42_verified_email(uid) is null
+    or not exists(select 1 from public.organization_memberships m join public.organizations o on o.id=m.organization_id
+      where m.organization_id=p_organization_id and m.user_id=uid and m.active and m.role='leader' and o.active) then
+    raise exception 'Dispute unavailable' using errcode='42501';
+  end if;
   perform 1 from public.organizations o where o.id=p_organization_id and o.active for update;
   if not found or uid is null or uid=p_user_id then raise exception 'Dispute unavailable' using errcode='42501'; end if;
   perform 1 from auth.users u where u.id=uid for share;
@@ -299,6 +305,12 @@ begin
   if p_checkpoint_id is null or p_request_id is null or not offline_b1_private.a42_reason_ok(p_reason) then
     raise exception 'Invalid dispute request' using errcode='22023';
   end if;
+  -- Cheap caller-only snapshot filter, then repeat authoritative checks after locking.
+  perform offline_b1_private.a42_read_committed();
+  if not exists(select 1 from offline_b1_private.a4_original_results r
+    where r.event_id=p_event_id and r.student_id=offline_b1_private.a42_identity(uid)) then
+    raise exception 'Dispute unavailable' using errcode='42501';
+  end if;
   ev:=offline_b1_private.a42_event_lock(p_event_id);
   sid:=offline_b1_private.a42_lock_identity(uid);
   if not exists(select 1 from offline_b1_private.a4_original_results r where r.event_id=ev.id and r.student_id=sid) then
@@ -344,6 +356,14 @@ begin
     or p_outcome not in ('APPROVED_EXCUSE','APPROVED_ATTENDANCE_CORRECTION','REJECTED')
     or not offline_b1_private.a42_reason_ok(p_reason) or p_physical_evidence_examined is null or p_escalation is null then
     raise exception 'Invalid dispute decision' using errcode='22023';
+  end if;
+  perform offline_b1_private.a42_read_committed();
+  if not exists(select 1 from public.events e join offline_b1_private.a4_publications p on p.event_id=e.id
+    join offline_b1_private.a42_disputes d on d.event_id=e.id and d.dispute_id=p_dispute_id
+    where e.id=p_event_id and e.state='FINALIZED'
+      and offline_b1_private.a42_authority(e.organization_id,uid) is not null
+      and d.student_id<>offline_b1_private.a42_identity(uid) and d.actor_id<>uid) then
+    raise exception 'Dispute unavailable' using errcode='42501';
   end if;
   ev:=offline_b1_private.a42_event_lock(p_event_id);
   token:=offline_b1_private.a42_lock_reviewer(ev.organization_id,uid);

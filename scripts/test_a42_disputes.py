@@ -213,6 +213,7 @@ def runtime():
     check("head gets initial guarded revisions",rpc(HEAD,get_grant())==dict(organization_id=ORG,user_id=DELEGATE,head_revision="1",membership_revision="1",revision="0",active=False))
     g=rpc(HEAD,grant(True,0,1))
     b1.same_receipt(g,rpc(HEAD,grant(True,0,1)))
+    denied(HEAD,grant(False,0,1),"Dispute request conflicts")
     check("grant revision and authority",g["revision"]=="1" and rpc(DELEGATE,listing(event))["authority_token"]=="delegate:1:1")
     check("grant does not assign scanner",sql(f"select not exists(select 1 from public.event_staff where staff_user_id='{DELEGATE}');")=="t")
     denied(DELEGATE,grant(True,0,1,target=STAFF),UNAVAILABLE)
@@ -236,6 +237,10 @@ def runtime():
     did=rpc(DELEGATE,submit(event,c2,6))["dispute_id"]
     mid=rpc(ADMIN,submit(event,c1,7))["dispute_id"]
     check("pending does not alter assessment",rpc(REGULAR,effective(event))["effective"]["assessed_centavos"]==5000)
+    pending=rpc(ABSENT,effective(event))
+    check("pending zero-rate miss remains required",pending["effective"]["required_checkpoint_count"]==2
+          and pending["effective"]["status"]=="ABSENT" and pending["effective"]["assessed_centavos"]==5000
+          and pending["checkpoints"][1]["effective_required"] and pending["checkpoints"][1]["effective_missed_centavos"]==0)
     for actor,disp,token in ((HEAD,hid,"head:1"),(DELEGATE,did,"delegate:1:1"),(ADMIN,mid,"admin")):
         denied(actor,decide(event,disp,1,token,"APPROVED_EXCUSE"),UNAVAILABLE)
         denied(actor,review_detail(event,disp),UNAVAILABLE)
@@ -277,6 +282,9 @@ def runtime():
     for role,rev in (("leader",3),("staff",4)):
         result=rpc(ADMIN,f"public.update_org_member('{ORG}','{DELEGATE}','{role}',true,{rev})")
         check("role tenure changed",result["status"]=="updated" and result["membership"]["revision"]==str(rev+1))
+        if role=="leader":
+            check("new Head authority independent of prior grant",rpc(DELEGATE,listing(event))["authority_token"]=="head:4")
+            denied(DELEGATE,decide(event,aid,2,"delegate:3:6","APPROVED_EXCUSE"),"Stale review authority")
     denied(DELEGATE,listing(event),UNAVAILABLE)
     rpc(HEAD,grant(True,6,7,membership=5))
     denied(DELEGATE,decide(event,aid,2,"delegate:3:6","APPROVED_EXCUSE"),"Stale review authority")
