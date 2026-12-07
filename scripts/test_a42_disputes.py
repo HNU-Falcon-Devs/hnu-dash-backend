@@ -282,8 +282,17 @@ def runtime():
     for actor,disp,token in ((HEAD,hid,"head:1"),(DELEGATE,did,"delegate:1:1"),(ADMIN,mid,"admin")):
         denied(actor,decide(event,disp,1,token,"APPROVED_EXCUSE"),UNAVAILABLE)
         denied(actor,review_detail(event,disp),UNAVAILABLE)
-        check("self dispute excluded from scoped list",all(x["dispute_id"]!=disp for x in rpc(actor,listing(event))["items"]))
+        if actor==ADMIN:
+            denied(actor,listing(event),UNAVAILABLE)
+        else:
+            check("self dispute excluded from scoped list",all(x["dispute_id"]!=disp for x in rpc(actor,listing(event))["items"]))
     denied(NONSTUDENT,decide(event,rid,1,"admin","APPROVED_EXCUSE"),UNAVAILABLE)
+    denied(ADMIN,decide(event,rid,1,"admin","APPROVED_EXCUSE"),UNAVAILABLE)
+    denied(ADMIN,review_detail(event,rid),UNAVAILABLE)
+    denied(ADMIN,decide(event,hid,1,"admin","APPROVED_EXCUSE"),UNAVAILABLE)
+    denied(ADMIN,review_detail(event,hid),UNAVAILABLE)
+    check("ordinary Admin and partially conflicted denials persist no decisions",
+          sql(f"select count(*) from {P}a42_decisions;")=="0")
     denied(DELEGATE,decide(event,rid,1,"delegate:1:1","APPROVED_EXCUSE",2,True),UNAVAILABLE)
 
     duplicate=a2.uid(1,99)
@@ -299,6 +308,12 @@ def runtime():
     ordinary=decide(event,rid,1,"delegate:1:1","REJECTED")
     rejection=blocked("review-first",DELEGATE,ordinary,HEAD,grant(False,1,2))
     b1.same_receipt(rejection,rpc(DELEGATE,ordinary))
+    check("Admin discovers only ordinary rejection",
+          [x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]]==[rid]
+          and rpc(ADMIN,review_detail(event,rid))["authority_token"]=="admin")
+    denied(ADMIN,review_detail(event,aid),UNAVAILABLE)
+    denied(ADMIN,review_detail(event,hid),UNAVAILABLE)
+    denied(ADMIN,review_detail(second,rid),UNAVAILABLE)
     revoked=rpc(HEAD,grant(False,1,2))
     b1.same_receipt(revoked,rpc(HEAD,grant(False,1,2)))
     denied(DELEGATE,ordinary,UNAVAILABLE)
@@ -349,14 +364,20 @@ def runtime():
         escal=decide(event,rid,5,"admin","APPROVED_ATTENDANCE_CORRECTION",2,True)
         escalation=blocked("competing-escalation",ADMIN,escal,ADMIN,decide(event,rid,6,"admin","APPROVED_EXCUSE",2,True))
         b1.same_receipt(escalation,rpc(ADMIN,escal))
+        denied(ADMIN,review_detail(event,rid),UNAVAILABLE)
+        denied(ADMIN,listing(event),UNAVAILABLE)
         denied(ADMIN,decide(event,rid,6,"admin","APPROVED_EXCUSE",2,True),"Stale dispute decision")
         denied(HEAD,decide(event,rid,7,"head:1","REJECTED"),"Stale dispute decision")
     finally:
         set_deadline_fixture(event,times["deadline"])
         check("original deadline restored",publication_times(event)==times)
     # Concurrent ordinary decisions: only first can commit.
-    blocked("competing-ordinary",HEAD,decide(event,did,8,"head:1","REJECTED"),ADMIN,decide(event,did,9,"admin","APPROVED_EXCUSE"))
-    denied(ADMIN,decide(event,did,9,"admin","APPROVED_EXCUSE"),"Stale dispute decision")
+    blocked("competing-ordinary",HEAD,decide(event,mid,8,"head:1","REJECTED"),DELEGATE,
+            decide(event,mid,9,"delegate:5:7","APPROVED_EXCUSE"))
+    denied(DELEGATE,decide(event,mid,9,"delegate:5:7","APPROVED_EXCUSE"),"Stale dispute decision")
+    denied(ADMIN,decide(event,mid,9,"admin","APPROVED_EXCUSE",2,True),UNAVAILABLE)
+    rpc(HEAD,decide(event,did,10,"head:1","REJECTED"))
+    denied(ADMIN,decide(event,did,9,"admin","APPROVED_EXCUSE"),UNAVAILABLE)
     for cp,n in ((d1,30),(d2,31)):
         disp=rpc(ABSENT,submit(second,cp,n))["dispute_id"]
         rpc(HEAD,decide(second,disp,n,"head:1","APPROVED_EXCUSE"))
@@ -405,6 +426,122 @@ def runtime():
         else:
             raise AssertionError("history delete allowed")
     check("all original frozen evidence, publications and receipts unchanged",snapshot(runtime=True)==original)
+    r2_admin_boundaries(event,second,hid,did,mid)
+
+def r2_admin_boundaries(event,second,hid,did,mid):
+    # Separate actually published other-organization case; reuse accepted
+    # synthetic setup/closure/finalization, restore Python fixture globals.
+    other=a2.OTHER
+    sql(f"insert into public.organization_memberships(organization_id,user_id,role,granted_by) "
+        f"values('{other}','{DELEGATE}','staff','{ADMIN}');"
+        f"insert into {P}entry_enabled_organizations values('{other}');"
+        f"insert into {P}a2_enabled_organizations values('{other}');"
+        f"insert into {P}a4_enabled_organizations values('{other}');")
+    rpc(ADMIN,f"public.set_organization_population_v2('{other}',{a2.j(a2.POP)})")
+    saved=(a2.ORG,a2.HEAD,a2.STAFF,a4.HEAD,a4.STAFF)
+    try:
+        a2.ORG,a2.HEAD,a2.STAFF,a4.HEAD,a4.STAFF=other,STAFF,DELEGATE,STAFF,DELEGATE
+        oe,oc1,oc2,assignment,_=a2.setup(23)
+        a4.finish(oe,oc1,oc2,assignment,23,[])
+        rpc(STAFF,f"public.finalize_event_obligations_v2('{oe}')")
+    finally:
+        a2.ORG,a2.HEAD,a2.STAFF,a4.HEAD,a4.STAFF=saved
+    foreign=rpc(REGULAR,submit(oe,oc1,100))["dispute_id"]
+    before=snapshot(runtime=True)
+    # hid is the Head's own pending dispute; did is an ordinary rejection;
+    # mid is an ordinary rejection of the Admin's own request.
+    def admin_denied():
+        denied(ADMIN,review_detail(event,hid),UNAVAILABLE)
+        denied(ADMIN,decide(event,hid,100,"admin","REJECTED"),UNAVAILABLE)
+        check("Admin conflict denial leaves no first-instance decision",
+              sql(f"select count(*) from {P}a42_decisions where dispute_id='{hid}';")=="0")
+    admin_denied()  # verified nonconflicted delegate still available
+    denied(ADMIN,listing(oe),UNAVAILABLE)
+    denied(ADMIN,review_detail(oe,foreign),UNAVAILABLE)
+    denied(ADMIN,decide(oe,foreign,101,"admin","REJECTED"),UNAVAILABLE)
+    denied(ADMIN,review_detail(oe,did),UNAVAILABLE)
+    denied(HEAD,listing(oe),UNAVAILABLE)
+    check("Admin sees ordinary rejection but not own rejection or ordinary pending cases",
+          [x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]]==[did])
+    denied(ADMIN,review_detail(event,mid),UNAVAILABLE)
+
+    # Ambiguous, unlinked/unconfirmed and inactive/stale designations do not
+    # turn the Head's proven conflict into an Admin fallback.
+    duplicate=a2.uid(1,98)
+    sql(f"insert into auth.users(id,instance_id,aud,role,email,created_at,updated_at) values "
+        f"('{duplicate}','00000000-0000-0000-0000-000000000000','authenticated','authenticated','A42-CI-DELEGATE@hnu.edu.ph',now(),now());")
+    admin_denied()
+    sql(f"delete from auth.users where id='{duplicate}';")
+    sql(f"update auth.users set email_confirmed_at=null where id='{DELEGATE}';")
+    admin_denied()
+    sql(f"update auth.users set email_confirmed_at=now() where id='{DELEGATE}';")
+    check("delegate deactivation",rpc(HEAD,f"public.update_head_staff('{ORG}','{DELEGATE}',false,5)")["status"]=="updated")
+    admin_denied()
+    check("delegate rejoin stale grant",rpc(HEAD,f"public.update_head_staff('{ORG}','{DELEGATE}',true,6)")["status"]=="updated")
+    admin_denied()
+    rpc(HEAD,grant(False,7,100,membership=7))
+    # Absence of Head and inactive Head independently fail closed even when
+    # no delegate is currently designated. Restore through accepted authority RPC.
+    check("Head deactivation",rpc(ADMIN,f"public.update_org_member('{ORG}','{HEAD}','leader',false,1)")["status"]=="updated")
+    admin_denied()
+    check("Head reactivation",rpc(ADMIN,f"public.update_org_member('{ORG}','{HEAD}','leader',true,2)")["status"]=="updated")
+    check("Head removed from reviewer role",rpc(ADMIN,f"public.update_org_member('{ORG}','{HEAD}','staff',true,3)")["status"]=="updated")
+    admin_denied()
+    check("Head restored",rpc(ADMIN,f"public.update_org_member('{ORG}','{HEAD}','leader',true,4)")["status"]=="updated")
+    # The only designated current reviewer is now the verified conflicted
+    # Head. Verify the Admin independently, and reject uncertain Head proof.
+    sql(f"update auth.users set email_confirmed_at=null where id='{HEAD}';")
+    admin_denied()
+    sql(f"update auth.users set email_confirmed_at=now() where id='{HEAD}';")
+    sql(f"update auth.users set email_confirmed_at=null where id='{ADMIN}';")
+    admin_denied()
+    sql(f"update auth.users set email_confirmed_at=now() where id='{ADMIN}';")
+    denied(NONSTUDENT,review_detail(event,hid),UNAVAILABLE)
+    denied(NONSTUDENT,decide(event,hid,100,"admin","REJECTED"),UNAVAILABLE)
+    check("only verified conflict and ordinary rejection visible to Admin",
+          {x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]}=={hid,did}
+          and rpc(ADMIN,review_detail(event,hid))["authority_token"]=="admin")
+    check("Admin page filters before pagination",
+          len(rpc(ADMIN,listing(event,1,0))["items"])==1
+          and len(rpc(ADMIN,listing(event,1,1))["items"])==1
+          and rpc(ADMIN,listing(event,1,2))["items"]==[])
+    denied(ADMIN,listing(second),UNAVAILABLE)
+    denied(ADMIN,review_detail(oe,hid),UNAVAILABLE)
+    # Dual-role Head still cannot act on own dispute even if also an Admin.
+    sql(f"insert into public.platform_admins(user_id) values('{HEAD}');")
+    try:
+        denied(HEAD,review_detail(event,hid),UNAVAILABLE)
+        denied(HEAD,decide(event,hid,102,"admin","REJECTED"),UNAVAILABLE)
+    finally:
+        sql(f"delete from public.platform_admins where user_id='{HEAD}';")
+    # Both orders of the grant/proof race, with the same existing event-first
+    # lock and actual competing sessions. Grant-first cannot admit the Admin.
+    conflict=decide(event,hid,100,"admin","REJECTED")
+    blocked("admin-conflict-grant-first",HEAD,grant(True,8,101,membership=7,head=5),
+            ADMIN,conflict)
+    admin_denied()
+    rpc(HEAD,grant(False,9,102,membership=7,head=5))
+    first=blocked("admin-conflict-first",ADMIN,conflict,
+                  HEAD,grant(True,10,103,membership=7,head=5))
+    check("conflict path recorded at first-instance revision",
+          first["revision"]==2 and first["status"]=="REJECTED"
+          and first["authority"]=="admin" and not first["escalation"])
+    b1.same_receipt(first,rpc(ADMIN,conflict))
+    denied(ADMIN,review_detail(event,hid),UNAVAILABLE)
+    denied(ADMIN,decide(event,hid,103,"admin","APPROVED_EXCUSE",2,True),"Stale dispute decision")
+    denied(ADMIN,decide(event,hid,104,"admin","APPROVED_EXCUSE"),"Stale dispute decision")
+    denied(HEAD,decide(event,hid,105,"head:5","APPROVED_EXCUSE"),UNAVAILABLE)
+    check("conflict first-instance finality",
+          sql(f"select count(*)=1 and min(revision)=2 and max(revision)=2 from {P}a42_decisions where dispute_id='{hid}';")=="t")
+    check("Admin visibility retains only eligible ordinary rejection",
+          [x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]]==[did])
+    # After a new nonconflicted delegation, even an exact conflict replay
+    # cannot bypass the live proof. No new history is created.
+    rpc(HEAD,grant(True,10,103,membership=7,head=5))
+    denied(ADMIN,conflict,UNAVAILABLE)
+    check("conflict history remains immutable after eligibility change",
+          sql(f"select count(*)=1 and min(revision)=2 from {P}a42_decisions where dispute_id='{hid}';")=="t")
+    check("R2 original evidence and publication snapshots unchanged",snapshot(runtime=True)==before)
 
 if __name__=="__main__":
     mode=sys.argv[1] if len(sys.argv)==2 else ""

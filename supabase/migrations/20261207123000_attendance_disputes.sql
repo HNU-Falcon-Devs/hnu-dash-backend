@@ -88,7 +88,7 @@ begin
   if not exists(select 1 from offline_b1_private.a42_disputes d where d.dispute_id=new.dispute_id
       and d.student_id<>new.reviewer_student_id and d.actor_id<>new.actor_id)
     or (new.revision=3 and not exists(select 1 from offline_b1_private.a42_decisions d
-      where d.dispute_id=new.dispute_id and d.revision=2 and d.outcome='REJECTED')) then
+      where d.dispute_id=new.dispute_id and d.revision=2 and d.outcome='REJECTED' and d.authority_token<>'admin')) then
     raise exception 'Invalid dispute decision chain' using errcode='55000';
   end if;
   return new;
@@ -154,7 +154,6 @@ $$;
 create function offline_b1_private.a42_authority(p_org uuid,p_user uuid)
 returns text language sql stable set search_path='' as $$
   select case
-    when exists(select 1 from public.platform_admins a where a.user_id=p_user) then 'admin'
     when m.active and m.role='leader' then 'head:'||m.revision::text
     when m.active and m.role='staff' and g.active and g.membership_revision=m.revision
       then 'delegate:'||m.revision::text||':'||g.revision::text
@@ -165,6 +164,57 @@ returns text language sql stable set search_path='' as $$
     where x.organization_id=o.id and x.user_id=p_user order by x.revision desc limit 1) g on true
   where o.id=p_org and o.active and offline_b1_private.a42_identity(p_user) is not null;
 $$;
+-- Admin is not an ordinary reviewer. A dual-role caller may use independent
+-- scoped ordinary authority, never the Admin row as an ordinary entitlement.
+create function offline_b1_private.a42_admin_authority(p_org uuid,p_user uuid)
+returns text language sql stable set search_path='' as $$
+  select 'admin'::text from public.organizations o
+  where o.id=p_org and o.active and offline_b1_private.a42_identity(p_user) is not null
+    and exists(select 1 from public.platform_admins a where a.user_id=p_user);
+$$;
+
+-- A designation is a Head row or latest explicitly active review grant.
+-- Inactive Heads and inactive/stale grants are unresolved designations, not
+-- proof of conflict. A revoked grant is no longer a designation. Require at
+-- least one Head and a nonempty set of independently verified conflicts.
+create function offline_b1_private.a42_conflict_candidates(p_org uuid)
+returns table(reviewer_id uuid,is_head boolean,current_designation boolean)
+language sql stable set search_path='' as $$
+  select m.user_id,m.role='leader',m.active and (m.role='leader' or
+    (m.role='staff' and coalesce(g.active and g.membership_revision=m.revision,false)))
+  from public.organization_memberships m
+  left join lateral (select x.active,x.membership_revision from offline_b1_private.a42_review_grants x
+    where x.organization_id=m.organization_id and x.user_id=m.user_id order by x.revision desc limit 1) g on true
+  where m.organization_id=p_org and (m.role='leader' or coalesce(g.active,false));
+$$;
+create function offline_b1_private.a42_all_reviewers_conflicted(p_org uuid,p_student text,p_actor uuid)
+returns boolean language sql stable set search_path='' as $$
+  select coalesce(bool_or(c.is_head),false) and coalesce(bool_and(c.current_designation
+    and i.sid is not null and (i.sid=p_student or c.reviewer_id=p_actor)),false)
+  from offline_b1_private.a42_conflict_candidates(p_org) c
+  cross join lateral (select offline_b1_private.a42_identity(c.reviewer_id) as sid) i;
+$$;
+create function offline_b1_private.a42_decision_authority(p_org uuid,p_user uuid,
+  p_dispute offline_b1_private.a42_disputes,p_escalation boolean)
+returns text language sql stable set search_path='' as $$
+  select case when p_escalation then offline_b1_private.a42_admin_authority(p_org,p_user)
+    else coalesce(offline_b1_private.a42_authority(p_org,p_user),
+      case when offline_b1_private.a42_all_reviewers_conflicted(p_org,p_dispute.student_id,p_dispute.actor_id)
+        then offline_b1_private.a42_admin_authority(p_org,p_user) end) end;
+$$;
+-- Only currently actionable Admin cases are discoverable. Exact authorized
+-- receipt replay is separately checked by the mutation RPC, not by a list.
+create function offline_b1_private.a42_admin_visible(p_org uuid,p_dispute offline_b1_private.a42_disputes)
+returns boolean language sql stable set search_path='' as $$
+  select case
+    when not exists(select 1 from offline_b1_private.a42_decisions x where x.dispute_id=p_dispute.dispute_id)
+      then offline_b1_private.a42_all_reviewers_conflicted(p_org,p_dispute.student_id,p_dispute.actor_id)
+    else exists(select 1 from offline_b1_private.a42_decisions x where x.dispute_id=p_dispute.dispute_id
+      and x.revision=2 and x.outcome='REJECTED' and x.authority_token<>'admin')
+      and not exists(select 1 from offline_b1_private.a42_decisions x where x.dispute_id=p_dispute.dispute_id and x.revision=3)
+    end;
+$$;
+
 create function offline_b1_private.a42_event_lock(p_event uuid)
 returns public.events language plpgsql volatile set search_path='' as $$
 declare ev public.events%rowtype;
@@ -177,17 +227,39 @@ begin
   return ev;
 end;
 $$;
-create function offline_b1_private.a42_lock_reviewer(p_org uuid,p_user uuid)
+create function offline_b1_private.a42_lock_reviewer(p_org uuid,p_user uuid,p_admin boolean,p_conflict boolean)
 returns text language plpgsql volatile set search_path='' as $$
-declare token text;
+declare token text; reviewer uuid;
 begin
-  -- SHARE conflicts with the grant operation's organization UPDATE lock.
-  perform 1 from public.organizations o where o.id=p_org and o.active for share;
+  if p_conflict then
+    -- Exclusive parent lock excludes grant changes and membership admission
+    -- (existing assignment RPCs lock org SHARE; new FK references need KEY SHARE).
+    perform 1 from public.organizations o where o.id=p_org and o.active for update;
+  else
+    perform 1 from public.organizations o where o.id=p_org and o.active for share;
+  end if;
   if not found then raise exception 'Dispute unavailable' using errcode='42501'; end if;
   perform offline_b1_private.a42_lock_identity(p_user);
-  perform 1 from public.platform_admins a where a.user_id=p_user for share;
-  perform 1 from public.organization_memberships m where m.organization_id=p_org and m.user_id=p_user for share;
-  token:=offline_b1_private.a42_authority(p_org,p_user);
+  if p_admin then
+    perform 1 from public.platform_admins a where a.user_id=p_user for share;
+    if not found then raise exception 'Dispute unavailable' using errcode='42501'; end if;
+    if p_conflict then
+      -- Lock every existing membership, including inactive rows. A1b Admin
+      -- deactivation need not take the org lock; this closes that race.
+      perform m.user_id from public.organization_memberships m
+        where m.organization_id=p_org order by m.user_id for share;
+      -- Lock each designated identity, not merely the deciding Admin.
+      for reviewer in select c.reviewer_id from offline_b1_private.a42_conflict_candidates(p_org) c
+        order by c.reviewer_id loop
+        perform offline_b1_private.a42_lock_identity(reviewer);
+      end loop;
+    end if;
+    token:=offline_b1_private.a42_admin_authority(p_org,p_user);
+  else
+    perform 1 from public.organization_memberships m where m.organization_id=p_org and m.user_id=p_user for share;
+    if not found then raise exception 'Dispute unavailable' using errcode='42501'; end if;
+    token:=offline_b1_private.a42_authority(p_org,p_user);
+  end if;
   if token is null then raise exception 'Dispute unavailable' using errcode='42501'; end if;
   return token;
 end;
@@ -351,6 +423,7 @@ create function public.decide_attendance_dispute_v1(p_event_id uuid,p_dispute_id
 returns jsonb language plpgsql volatile security definer set search_path='' set timezone='UTC' set lock_timeout='250ms' as $$
 declare uid uuid:=auth.uid(); sid text; token text; ev public.events%rowtype; d offline_b1_private.a42_disputes%rowtype;
   prior offline_b1_private.a42_decisions%rowtype; receipt offline_b1_private.a42_decisions%rowtype; replay boolean:=false;
+  admission_token text;
 begin
   if p_dispute_id is null or p_request_id is null or p_expected_revision is null or p_expected_revision not in (1,2)
     or p_authority_token is null or length(p_authority_token)>100 or p_outcome is null
@@ -359,18 +432,21 @@ begin
     raise exception 'Invalid dispute decision' using errcode='22023';
   end if;
   perform offline_b1_private.a42_read_committed();
-  if not exists(select 1 from public.events e join offline_b1_private.a4_publications p on p.event_id=e.id
+  select offline_b1_private.a42_decision_authority(e.organization_id,uid,candidate_dispute,p_escalation)
+    into admission_token from public.events e join offline_b1_private.a4_publications p on p.event_id=e.id
     join offline_b1_private.a42_disputes candidate_dispute on candidate_dispute.event_id=e.id and candidate_dispute.dispute_id=p_dispute_id
     where e.id=p_event_id and e.state='FINALIZED'
-      and offline_b1_private.a42_authority(e.organization_id,uid) is not null
-      and candidate_dispute.student_id<>offline_b1_private.a42_identity(uid) and candidate_dispute.actor_id<>uid) then
-    raise exception 'Dispute unavailable' using errcode='42501';
-  end if;
+      and candidate_dispute.student_id<>offline_b1_private.a42_identity(uid) and candidate_dispute.actor_id<>uid;
+  if admission_token is null then raise exception 'Dispute unavailable' using errcode='42501'; end if;
   ev:=offline_b1_private.a42_event_lock(p_event_id);
-  token:=offline_b1_private.a42_lock_reviewer(ev.organization_id,uid);
+  token:=offline_b1_private.a42_lock_reviewer(ev.organization_id,uid,admission_token='admin',
+    admission_token='admin' and not p_escalation);
   sid:=offline_b1_private.a42_identity(uid);
   select * into d from offline_b1_private.a42_disputes x where x.event_id=ev.id and x.dispute_id=p_dispute_id;
   if not found or sid is null or (sid=d.student_id or uid=d.actor_id) or (p_escalation and token<>'admin') then
+    raise exception 'Dispute unavailable' using errcode='42501';
+  end if;
+  if token='admin' and not p_escalation and not offline_b1_private.a42_all_reviewers_conflicted(ev.organization_id,d.student_id,d.actor_id) then
     raise exception 'Dispute unavailable' using errcode='42501';
   end if;
   if token<>p_authority_token then raise exception 'Stale review authority' using errcode='55000'; end if;
@@ -390,7 +466,7 @@ begin
     select * into prior from offline_b1_private.a42_decisions x where x.dispute_id=d.dispute_id
       order by x.revision desc limit 1;
     if coalesce(prior.revision,1)<>p_expected_revision
-      or (p_escalation and (prior.revision is distinct from 2 or prior.outcome is distinct from 'REJECTED'))
+      or (p_escalation and (prior.revision is distinct from 2 or prior.outcome is distinct from 'REJECTED' or prior.authority_token='admin'))
       or (not p_escalation and prior.revision is not null) then
       raise exception 'Stale dispute decision' using errcode='55000';
     end if;
@@ -400,7 +476,7 @@ begin
       returning * into receipt;
   end if;
   if offline_b1_private.a42_identity(uid) is distinct from sid or
-    offline_b1_private.a42_authority(ev.organization_id,uid) is distinct from token then
+    offline_b1_private.a42_decision_authority(ev.organization_id,uid,d,p_escalation) is distinct from token then
     raise exception 'Dispute unavailable' using errcode='42501';
   end if;
   return offline_b1_private.a42_decision_json(receipt)||jsonb_build_object('replayed',replay);
@@ -501,16 +577,20 @@ declare result jsonb;
 begin
   perform offline_b1_private.a42_read_committed();
   perform offline_b1_private.a42_page(p_limit,p_offset);
-  with caller as materialized(select e.id,offline_b1_private.a42_identity(auth.uid()) as sid,
-    offline_b1_private.a42_authority(e.organization_id,auth.uid()) as token
+  with caller as materialized(select e.id,e.organization_id,offline_b1_private.a42_identity(auth.uid()) as sid,
+    coalesce(offline_b1_private.a42_authority(e.organization_id,auth.uid()),
+      offline_b1_private.a42_admin_authority(e.organization_id,auth.uid())) as token
     from public.events e join offline_b1_private.a4_publications p on p.event_id=e.id
     where e.id=p_event_id and e.state='FINALIZED'),
-  page as materialized(select d.* from offline_b1_private.a42_disputes d cross join caller c
+  eligible as not materialized(select d.* from offline_b1_private.a42_disputes d cross join caller c
     where c.token is not null and d.event_id=c.id and d.student_id<>c.sid and d.actor_id<>auth.uid()
+      and (c.token<>'admin' or offline_b1_private.a42_admin_visible(c.organization_id,d))),
+  page as materialized(select * from eligible d
     order by d.submitted_at desc,d.dispute_id desc limit p_limit offset p_offset)
   select jsonb_build_object('event_id',c.id,'authority_token',c.token,'items',(select coalesce(jsonb_agg(
     offline_b1_private.a42_review_item(p) order by p.submitted_at desc,p.dispute_id desc),'[]'::jsonb) from page p))
-    into result from caller c where c.token is not null and c.sid is not null;
+    into result from caller c where c.token is not null and c.sid is not null
+      and (c.token<>'admin' or exists(select 1 from eligible));
   if result is null then raise exception 'Dispute unavailable' using errcode='42501'; end if;
   return result;
 end;
@@ -520,13 +600,15 @@ returns jsonb language plpgsql stable security definer set search_path='' set ti
 declare result jsonb;
 begin
   perform offline_b1_private.a42_read_committed();
-  with caller as materialized(select e.id,offline_b1_private.a42_identity(auth.uid()) as sid,
-    offline_b1_private.a42_authority(e.organization_id,auth.uid()) as token
+  with caller as materialized(select e.id,e.organization_id,offline_b1_private.a42_identity(auth.uid()) as sid,
+    coalesce(offline_b1_private.a42_authority(e.organization_id,auth.uid()),
+      offline_b1_private.a42_admin_authority(e.organization_id,auth.uid())) as token
     from public.events e join offline_b1_private.a4_publications p on p.event_id=e.id
     where e.id=p_event_id and e.state='FINALIZED')
   select offline_b1_private.a42_review_item(d)||jsonb_build_object('authority_token',c.token)
     into result from caller c join offline_b1_private.a42_disputes d on d.event_id=c.id and d.dispute_id=p_dispute_id
-    where c.token is not null and c.sid is not null and d.student_id<>c.sid and d.actor_id<>auth.uid();
+    where c.token is not null and c.sid is not null and d.student_id<>c.sid and d.actor_id<>auth.uid()
+      and (c.token<>'admin' or offline_b1_private.a42_admin_visible(c.organization_id,d));
   if result is null then raise exception 'Dispute unavailable' using errcode='42501'; end if;
   return result;
 end;
@@ -538,7 +620,11 @@ revoke all on function offline_b1_private.a42_immutable(),offline_b1_private.a42
   offline_b1_private.a42_decision_insert_guard(),offline_b1_private.a42_verified_email(uuid),
   offline_b1_private.a42_identity(uuid),offline_b1_private.a42_lock_identity(uuid),offline_b1_private.a42_read_committed(),
   offline_b1_private.a42_reason_ok(text),offline_b1_private.a42_page(integer,integer),
-  offline_b1_private.a42_authority(uuid,uuid),offline_b1_private.a42_event_lock(uuid),offline_b1_private.a42_lock_reviewer(uuid,uuid),
+  offline_b1_private.a42_authority(uuid,uuid),offline_b1_private.a42_admin_authority(uuid,uuid),
+  offline_b1_private.a42_conflict_candidates(uuid),offline_b1_private.a42_all_reviewers_conflicted(uuid,text,uuid),
+  offline_b1_private.a42_decision_authority(uuid,uuid,offline_b1_private.a42_disputes,boolean),
+  offline_b1_private.a42_admin_visible(uuid,offline_b1_private.a42_disputes),
+  offline_b1_private.a42_event_lock(uuid),offline_b1_private.a42_lock_reviewer(uuid,uuid,boolean,boolean),
   offline_b1_private.a42_submission_json(offline_b1_private.a42_disputes),
   offline_b1_private.a42_decision_json(offline_b1_private.a42_decisions),
   offline_b1_private.a42_dispute_json(uuid),offline_b1_private.a42_projection(uuid,text,boolean),
