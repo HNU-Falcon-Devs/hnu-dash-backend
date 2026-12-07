@@ -1,0 +1,18 @@
+# A4.1 — original attendance publication (synthetic only)
+
+Authority: [Backend #38](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/38), [A4 checkpoint](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7453367036). Base `293fa514b13a8a6ebb00dc8c5325d5c51a5b0b2d`. No operational publication, dispute, attachment, settlement, clearance, COA export or new role; institutional release, privacy and later A4 gates remain outstanding.
+
+A separately authorized synthetic operator may enable an organization in private `offline_b1_private.a4_enabled_organizations`. Empty by default. Only first successful A2 creation enrolls an event in the same transaction. Historical events, legacy events, old creation replay and gate removal never change enrollment. Config defaults to seven elapsed days, bounded integer 7–30 (upper bound provisional); event lock, expected revision, and current Head/Admin authority on enrolled unfrozen DRAFT. Same-value retry does not mutate; a changed desired value with stale revision fails. A2 preview token binds grace and revision for enrolled events only, preventing stale freeze even after change-away-and-back. Existing freeze fences private config. No new response fields on existing RPCs.
+
+First successful enrolled A2 finalization inserts one immutable publication in the existing transaction; failure rolls back original results, receipts, scans and FINALIZED transition. Original finalization timestamp is publication time, deadline = timestamp + grace*24 elapsed hours, UTC. Finalization replay never writes a publication or alters its original result. No backfill.
+
+| RPC | Named args | Result |
+| --- | --- | --- |
+| get_event_publication_grace_v1 | p_event_id uuid | event_id, grace_days, revision (decimal string); scoped Head/Admin |
+| set_event_publication_grace_v1 | p_event_id uuid, p_grace_days integer, p_expected_revision bigint | same; unfrozen DRAFT only |
+| list_my_published_attendance_v1 | p_limit integer=100, p_offset integer=0 | JSON array of own original rows, newest published_at then event_id descending |
+| get_my_published_attendance_v1 | p_event_id uuid | one original row plus checkpoints array (1–64), ordered by sort order/ID |
+
+List fields: event_id, title, organization_id, organization_name, published_at, finalized_at, dispute_deadline, status, category, required_checkpoint_count, accepted_checkpoint_count, assessed_centavos (integer). Detail additionally checkpoint_id, checkpoint_label, checkpoint_direction, checkpoint_sort_order, required, rate_centavos, accepted_evidence boolean, missed_centavos. Optional winners remain evidence but do not count toward required coverage; required zero-rate misses remain required. No foreign identity selectors or raw evidence. Current confirmed exact normalized unique institutional Auth identity, active authoritative student, matching profile link, single consistent statement snapshot; no Head/Admin bypass. Valid linked caller with no published rows gets []; identity unavailable or unknown/unpublished/foreign detail gets generic 42501. Invalid page/grace 22023, stale/frozen 55000, bounded setup lock contention 55P03. No new raw grants; explicit authenticated-only RPC execution, private RLS. Stable pagination on a fixed data snapshot, not a cross-call snapshot guarantee. Managed Auth phantom risk and real provider qualification remain.
+
+Forward-only repair; no reversal of publication or historical record rewrite. Preserve 17 earlier migrations, original A2/B2/legacy contracts. CI uses disposable synthetic DB only; no local retained QA or hosted migration. No assumption of real Auth qualification, institutional policy, privacy, physical or release approval.
