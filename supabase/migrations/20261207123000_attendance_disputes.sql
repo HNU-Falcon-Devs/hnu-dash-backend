@@ -61,6 +61,42 @@ create trigger a42_disputes_immutable before update or delete or truncate on off
 create trigger a42_decisions_immutable before update or delete or truncate on offline_b1_private.a42_decisions
   for each statement execute function offline_b1_private.a42_immutable();
 
+-- Defense in depth for private inserts: original eligibility and valid chain.
+-- RPCs still own live authority, the server admission clock and replay.
+create function offline_b1_private.a42_dispute_insert_guard() returns trigger
+language plpgsql set search_path='' as $
+begin
+  if not exists(select 1 from offline_b1_private.a4_publications p
+    join offline_b1_private.a2_obligations o on o.event_id=p.event_id
+    join public.events e on e.id=p.event_id
+    where p.event_id=new.event_id and e.state='FINALIZED'
+      and o.student_id=new.student_id and o.checkpoint_id=new.checkpoint_id and o.required
+      and new.submitted_at<p.dispute_deadline
+      and not exists(select 1 from public.attendance_scans s where s.event_id=o.event_id
+        and s.student_id=o.student_id and s.checkpoint_id=o.checkpoint_id
+        and s.outcome='accepted' and s.source='offline_v2')) then
+    raise exception 'Dispute unavailable' using errcode='42501';
+  end if;
+  return new;
+end;
+$;
+create trigger a42_dispute_insert_guard before insert on offline_b1_private.a42_disputes
+  for each row execute function offline_b1_private.a42_dispute_insert_guard();
+create function offline_b1_private.a42_decision_insert_guard() returns trigger
+language plpgsql set search_path='' as $
+begin
+  if not exists(select 1 from offline_b1_private.a42_disputes d where d.dispute_id=new.dispute_id
+      and d.student_id<>new.reviewer_student_id and d.actor_id<>new.actor_id)
+    or (new.revision=3 and not exists(select 1 from offline_b1_private.a42_decisions d
+      where d.dispute_id=new.dispute_id and d.revision=2 and d.outcome='REJECTED')) then
+    raise exception 'Invalid dispute decision chain' using errcode='55000';
+  end if;
+  return new;
+end;
+$;
+create trigger a42_decision_insert_guard before insert on offline_b1_private.a42_decisions
+  for each row execute function offline_b1_private.a42_decision_insert_guard();
+
 create function offline_b1_private.a42_verified_email(p_user uuid)
 returns text language sql stable set search_path='' as $$
   select membership_private.valid_email(u.email) from auth.users u
@@ -313,7 +349,7 @@ begin
   token:=offline_b1_private.a42_lock_reviewer(ev.organization_id,uid);
   sid:=offline_b1_private.a42_identity(uid);
   select * into d from offline_b1_private.a42_disputes x where x.event_id=ev.id and x.dispute_id=p_dispute_id;
-  if not found or sid is null or sid=d.student_id or (p_escalation and token<>'admin') then
+  if not found or sid is null or (sid=d.student_id or uid=d.actor_id) or (p_escalation and token<>'admin') then
     raise exception 'Dispute unavailable' using errcode='42501';
   end if;
   if token<>p_authority_token then raise exception 'Stale review authority' using errcode='55000'; end if;
@@ -449,7 +485,7 @@ begin
     from public.events e join offline_b1_private.a4_publications p on p.event_id=e.id
     where e.id=p_event_id and e.state='FINALIZED'),
   page as materialized(select d.* from offline_b1_private.a42_disputes d cross join caller c
-    where c.token is not null and d.event_id=c.id and d.student_id<>c.sid
+    where c.token is not null and d.event_id=c.id and d.student_id<>c.sid and d.actor_id<>auth.uid()
     order by d.submitted_at desc,d.dispute_id desc limit p_limit offset p_offset)
   select jsonb_build_object('event_id',c.id,'authority_token',c.token,'items',(select coalesce(jsonb_agg(
     offline_b1_private.a42_review_item(p) order by p.submitted_at desc,p.dispute_id desc),'[]'::jsonb) from page p))
@@ -469,7 +505,7 @@ begin
     where e.id=p_event_id and e.state='FINALIZED')
   select offline_b1_private.a42_review_item(d)||jsonb_build_object('authority_token',c.token)
     into result from caller c join offline_b1_private.a42_disputes d on d.event_id=c.id and d.dispute_id=p_dispute_id
-    where c.token is not null and c.sid is not null and d.student_id<>c.sid;
+    where c.token is not null and c.sid is not null and d.student_id<>c.sid and d.actor_id<>auth.uid();
   if result is null then raise exception 'Dispute unavailable' using errcode='42501'; end if;
   return result;
 end;
@@ -477,7 +513,8 @@ $$;
 
 revoke all on offline_b1_private.a42_review_grants,offline_b1_private.a42_disputes,
   offline_b1_private.a42_decisions,offline_b1_private.a42_slots from public,anon,authenticated,service_role;
-revoke all on function offline_b1_private.a42_immutable(),offline_b1_private.a42_verified_email(uuid),
+revoke all on function offline_b1_private.a42_immutable(),offline_b1_private.a42_dispute_insert_guard(),
+  offline_b1_private.a42_decision_insert_guard(),offline_b1_private.a42_verified_email(uuid),
   offline_b1_private.a42_identity(uuid),offline_b1_private.a42_lock_identity(uuid),offline_b1_private.a42_read_committed(),
   offline_b1_private.a42_reason_ok(text),offline_b1_private.a42_page(integer,integer),
   offline_b1_private.a42_authority(uuid,uuid),offline_b1_private.a42_event_lock(uuid),offline_b1_private.a42_lock_reviewer(uuid,uuid),
