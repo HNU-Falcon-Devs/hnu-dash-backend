@@ -231,8 +231,10 @@ def runtime():
     denied(ABSENT,a42.submit(event,c1,3),"Dispute deadline elapsed")
     b1.same_receipt(submitted,rpc(REGULAR,req))
     b1.same_receipt(rejected,rpc(HEAD,rej))
-    locked2=rpc(ADMIN,lock(second,2))
-    b1.same_receipt(locked2,rpc(ADMIN,lock(second,2)))
+    # An independently verified unlinked Admin may perform non-individual
+    # administration, but still cannot use individual dispute/clearance authority.
+    locked2=rpc(NONSTUDENT,lock(second,2))
+    b1.same_receipt(locked2,rpc(NONSTUDENT,lock(second,2)))
     b1.same_receipt(escalated,rpc(ADMIN,esc))
     check("lock receipt admitted at or after deadline",
           sql(f"select bool_and(l.locked_at>=p.dispute_deadline) from {P}a43_locks l join {P}a4_publications p using(event_id);")=="t")
@@ -321,17 +323,26 @@ def runtime():
           and fixed["prior_disposition"]=="missed" and fixed["new_disposition"]=="reviewer-credited")
     updated=rpc(HEAD,edit)
     check("schedule edit after correction commits",updated["revision"]=="3")
-    edit2=schedule(key,4,3,6,start,stamp("4 days"))
+    # Explicit early end revokes this organization only; a new explicit
+    # revision can schedule it again while the institutional season remains.
+    close_org=schedule(key,4,3,6,start,stamp("-1 second"))
     ac1=correction(event,"A2-CI-ABSENT",c1,"excused",key,4,3,0,11)
-    blocked("schedule-first-correction",HEAD,edit2,HEAD,ac1)
+    closed_org=blocked("schedule-close-first-correction",HEAD,close_org,HEAD,ac1)
+    b1.same_receipt(closed_org,rpc(HEAD,close_org))
     denied(HEAD,ac1,STALE)
-    ac1=correction(event,"A2-CI-ABSENT",c1,"excused",key,4,4,0,11)
+    denied(HEAD,correction(event,"A2-CI-ABSENT",c1,"excused",key,4,4,0,11),PERIOD)
+    check("organization close does not close institutional season or other schedule",
+          not rpc(ADMIN,"public.get_clearance_season_v1()")["season"]["closed"]
+          and rpc(STAFF,schedule_read(a2.OTHER))["schedule_revision"]=="1")
+    resumed=rpc(HEAD,schedule(key,4,4,60,start,stamp("4 days")))
+    check("explicit reschedule after organization period closure",resumed["revision"]=="5")
+    ac1=correction(event,"A2-CI-ABSENT",c1,"excused",key,4,5,0,11)
     a=rpc(HEAD,ac1)
-    ac2=correction(event,"A2-CI-ABSENT",c2,"reviewer-credited",key,4,4,1,12)
+    ac2=correction(event,"A2-CI-ABSENT",c2,"reviewer-credited",key,4,5,1,12)
     z=rpc(HEAD,ac2)
     check("zero-rate required slot still advances revision",z["rate_centavos"]==0 and z["before_assessed_centavos"]==0
           and z["after_assessed_centavos"]==0 and z["after_revision"]==2)
-    denied(HEAD,correction(event,"A2-CI-ABSENT",c1,"reviewer-credited",key,4,4,2,13),UNAVAILABLE)
+    denied(HEAD,correction(event,"A2-CI-ABSENT",c1,"reviewer-credited",key,4,5,2,13),UNAVAILABLE)
     own=rpc(REGULAR,a42.effective(event))
     check("original vs effective and rejected history preserved",
           own["original"]["assessed_centavos"]==5000 and own["effective"]["assessed_centavos"]==0
@@ -358,22 +369,22 @@ def runtime():
     check("Head tenure changed",res["status"]=="updated" and res["membership"]["revision"]=="3")
     denied(HEAD,reg,"Stale clearance authority")
     sql(f"update auth.users set email_confirmed_at=null where id='{HEAD}';")
-    denied(HEAD,correction(second,"A2-CI-ABSENT",d1,"excused",key,4,4,0,14,head=3),UNAVAILABLE)
+    denied(HEAD,correction(second,"A2-CI-ABSENT",d1,"excused",key,4,5,0,14,head=3),UNAVAILABLE)
     sql(f"update auth.users set email_confirmed_at=now() where id='{HEAD}';")
-    rpc(HEAD,correction(second,"A2-CI-ABSENT",d1,"excused",key,4,4,0,14,head=3))
-    all_exc=correction(second,"A2-CI-ABSENT",d2,"excused",key,4,4,1,15,head=3)
+    rpc(HEAD,correction(second,"A2-CI-ABSENT",d1,"excused",key,4,5,0,14,head=3))
+    all_exc=correction(second,"A2-CI-ABSENT",d2,"excused",key,4,5,1,15,head=3)
     close=season("close",4,5)
     result=blocked("correction-first-close",HEAD,all_exc,ADMIN,close)
     b1.same_receipt(result,rpc(HEAD,all_exc))
     check("all excused NOT_REQUIRED",rpc(ABSENT,a42.effective(second))["effective"]["status"]=="NOT_REQUIRED"
           and rpc(ABSENT,a42.effective(second))["effective"]["required_checkpoint_count"]==0)
-    still_missed=correction(second,"A2-CI-PARTIAL",d2,"excused",key,4,4,3,16,head=3)
+    still_missed=correction(second,"A2-CI-PARTIAL",d2,"excused",key,4,5,3,16,head=3)
     closed=blocked("season-close-first",ADMIN,close,HEAD,still_missed)
     b1.same_receipt(closed,rpc(ADMIN,close))
     denied(HEAD,still_missed,STALE)
-    denied(HEAD,correction(second,"A2-CI-PARTIAL",d2,"excused",key,5,4,3,16,head=3),PERIOD)
+    denied(HEAD,correction(second,"A2-CI-PARTIAL",d2,"excused",key,5,5,3,16,head=3),PERIOD)
     b1.same_receipt(result,rpc(HEAD,all_exc))
-    denied(HEAD,schedule(key,5,4,7,start,stamp("5 days"),head=3),PERIOD)
+    denied(HEAD,schedule(key,5,5,7,start,stamp("5 days"),head=3),PERIOD)
     check("season close leaves locks permanent",rpc(REGULAR,lock_read(event))["status"]=="LOCKED"
           and rpc(REGULAR,lock_read(second))["status"]=="LOCKED")
 

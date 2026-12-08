@@ -376,8 +376,10 @@ begin
       raise exception 'Stale clearance revision' using errcode='55000';
     end if;
     admitted:=clock_timestamp();
+    -- Explicitly shortening the interval through the present revokes this org
+    -- immediately, without closing the institutional season or granting past access.
     if season.closed or admitted>=season.ends_at or p_starts_at<season.starts_at or p_ends_at>season.ends_at
-      or p_ends_at<=admitted then raise exception 'Clearance period unavailable' using errcode='55000'; end if;
+      then raise exception 'Clearance period unavailable' using errcode='55000'; end if;
     insert into offline_b1_private.a43_schedules(season_id,organization_id,revision,season_revision,starts_at,ends_at,
       head_revision,actor_id,request_id,reason,recorded_at)
       values(p_season_id,p_organization_id,p_expected_schedule_revision+1,p_expected_season_revision,p_starts_at,p_ends_at,
