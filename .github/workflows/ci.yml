@@ -132,6 +132,15 @@ jobs:
           python3 scripts/test_a44_settlement.py upgrade-seed
           npm run supabase -- migration up --local
           python3 scripts/test_a44_settlement.py upgrade-check
+      - name: Verify populated A4.4 survives A4.5 upgrade
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          python3 -m py_compile scripts/test_a45_reporting.py
+          npm run supabase -- db reset --version 20261209051902
+          python3 scripts/test_a45_reporting.py upgrade-seed
+          npm run supabase -- migration up --local
+          python3 scripts/test_a45_reporting.py upgrade-check
       - name: Reset and lint database
         run: |
           npm run supabase -- db reset
@@ -228,6 +237,12 @@ jobs:
         run: |
           npm run supabase -- db reset
           python3 scripts/test_a44_settlement.py runtime
+      - name: Verify A4.5 audit report scope, coherence and attribution
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          npm run supabase -- db reset
+          python3 scripts/test_a45_reporting.py runtime
       - name: Stop local Supabase
         if: always()
         run: npm run supabase -- stop
