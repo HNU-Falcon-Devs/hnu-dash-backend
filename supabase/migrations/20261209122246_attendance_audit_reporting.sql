@@ -108,7 +108,8 @@ begin
       or x.obligation_count not between 1 and 64
       or jsonb_array_length(x.checkpoints)<>x.obligation_count)::integer,
     jsonb_build_object(
-      'as_of',asof,'organization_id',p_org,'date_timezone','Asia/Manila',
+      'as_of',asof,'organization_id',p_org,'organization_name',(select o.name from public.organizations o where o.id=p_org),
+      'date_timezone','Asia/Manila',
       'counts',jsonb_build_object('events',n_events,'participants',n_participants,
         'checkpoint_rows',n_slots,'history_rows',n_history),
       'totals',jsonb_build_object(
@@ -121,7 +122,13 @@ begin
       'participants',coalesce(jsonb_agg(jsonb_build_object('event_id',x.event_id,'student_id',x.student_id,
         'category',x.category,'original_status',x.status,'original_required_checkpoint_count',x.required_checkpoint_count,
         'original_accepted_checkpoint_count',x.accepted_checkpoint_count,'original_assessed_centavos',x.original_amount,
-        'effective',x.effective,'reduction_centavos',x.original_amount-x.effective_amount,
+        'effective',jsonb_build_object('status',x.effective->>'status',
+          'required_checkpoint_count',(x.effective->>'required_checkpoint_count')::integer,
+          'satisfied_checkpoint_count',(x.effective->>'satisfied_checkpoint_count')::integer,
+          'excused_checkpoint_count',(x.effective->>'excused_checkpoint_count')::integer,
+          'reviewer_credited_checkpoint_count',(x.effective->>'reviewer_credited_checkpoint_count')::integer,
+          'assessed_centavos',x.effective_amount,'revision',(x.effective->>'revision')::integer),
+        'reduction_centavos',x.original_amount-x.effective_amount,
         'settlement_revision',x.settlement_revision::text,'active_record_revision',x.active_revision::text,
         'recorded_centavos',x.recorded,'outstanding_centavos',x.outstanding,'excess_centavos',x.excess,
         'settlement_status',x.settlement_status,'checkpoints',x.checkpoints)
@@ -189,7 +196,9 @@ begin
   if p_organization_id is null or p_expected_head_revision is null or p_expected_head_revision<1
     or (p_event_id is not null and (p_date_from is not null or p_date_until is not null))
     or (p_event_id is null and (p_date_from is null or p_date_until is null
-      or p_date_from<date '1900-01-01' or p_date_until>date '9999-12-31')) then
+      or not isfinite(p_date_from) or not isfinite(p_date_until)
+      or p_date_from not between date '1900-01-01' and date '9999-12-31'
+      or p_date_until not between date '1900-01-01' and date '9999-12-31')) then
     raise exception 'Invalid report scope' using errcode='22023';
   end if;
   if p_event_id is null and p_date_until-p_date_from not between 1 and 366 then
