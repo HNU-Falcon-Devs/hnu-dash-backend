@@ -134,9 +134,30 @@ def runtime():
     event,c1,c2=a42.published(61,[(PARTIAL,2),("A2-CI-PRESENT",1),("A2-CI-PRESENT",2)],True)
     second,d1,d2=double_rate(62)
     third,_,_=a42.published(63,[])
+    # Real foreign published/locked event, not just unknown UUID.
+    other=a2.OTHER
+    sql(f"insert into public.organization_memberships(organization_id,user_id,role,granted_by) "
+        f"values('{other}','{DELEGATE}','staff','{ADMIN}');"
+        f"insert into {P}entry_enabled_organizations values('{other}');"
+        f"insert into {P}a2_enabled_organizations values('{other}');"
+        f"insert into {P}a4_enabled_organizations values('{other}');")
+    rpc(ADMIN,f"public.set_organization_population_v2('{other}',{a2.j(a2.POP)})")
+    saved=(a2.ORG,a2.HEAD,a2.STAFF,a4.HEAD,a4.STAFF)
+    try:
+        a2.ORG,a2.HEAD,a2.STAFF,a4.HEAD,a4.STAFF=other,STAFF,DELEGATE,STAFF,DELEGATE
+        foreign,fc1,fc2,assignment,_=a2.setup(64)
+        a4.finish(foreign,fc1,fc2,assignment,64,[])
+        rpc(STAFF,f"public.finalize_event_obligations_v2('{foreign}')")
+    finally:
+        a2.ORG,a2.HEAD,a2.STAFF,a4.HEAD,a4.STAFF=saved
+    a43.age(foreign)
+    rpc(STAFF,a43.lock(foreign,4))
     sx=a42.submit(event,c1,1)
     sub=rpc(REGULAR,sx)
     rpc(HEAD,a42.decide(event,sub["dispute_id"],1,"head:1","REJECTED"))
+    rpc(HEAD,a42.grant(True,0,1))
+    own_sub=rpc(HEAD,a42.submit(event,c2,2))
+    rpc(DELEGATE,a42.decide(event,own_sub["dispute_id"],2,"delegate:1:1","REJECTED"))
     for e in (event,second):
         a43.age(e)
         rpc(HEAD,a43.lock(e,1 if e==event else 2))
@@ -144,10 +165,12 @@ def runtime():
     key,start,end,_=open_period()
     initial=write(event,PARTIAL,key,1,1,2,0,1,token="delegate:1:1",reference="SYNTHETIC-BOOK-1")
     # Dispute-review permission is independent of settlement capability.
-    rpc(HEAD,a42.grant(True,0,1))
+    denied(HEAD,read(foreign,PARTIAL),UNAVAILABLE)
+    denied(HEAD,write(foreign,PARTIAL,key,1,1,0,0,90),UNAVAILABLE)
+    check("own foreign-event read independent",rpc(REGULAR,read(foreign))["assessed_centavos"]==5000)
     for actor in (ADMIN,NONSTUDENT,DELEGATE,STAFF,REGULAR,EMPTY):
         denied(actor,initial,UNAVAILABLE)
-    for actor in (ADMIN,NONSTUDENT,DELEGATE,STAFF,REGULAR):
+    for actor in (ADMIN,NONSTUDENT,DELEGATE,STAFF,ABSENT):
         denied(actor,read(event,PARTIAL),UNAVAILABLE)
     denied(HEAD,read(old,PARTIAL),UNAVAILABLE)
     denied(HEAD,read(third,PARTIAL),UNAVAILABLE)
@@ -165,6 +188,18 @@ def runtime():
     b1.same_receipt(g,rpc(HEAD,grant(True,0,1)))
     denied(HEAD,grant(False,0,1),CONFLICT)
     check("explicit separate grant active",rpc(HEAD,grant_read())["active"])
+    # Privileged disposable relink fixture tests original submitting actor
+    # recusal independently of current linked student ID; restore in finally.
+    sql(f"begin; update public.students set institutional_email=null where student_id='A2-CI-HEAD';"
+        f"update public.students set institutional_email='a2-ci-head@hnu.edu.ph' where student_id='{UNREGISTERED}';"
+        f"update public.profiles set student_id='{UNREGISTERED}' where user_id='{HEAD}'; commit;")
+    try:
+        denied(HEAD,write(event,"A2-CI-HEAD",key,1,1,2,0,90,amount=10000),UNAVAILABLE)
+        denied(HEAD,read(event,"A2-CI-HEAD"),UNAVAILABLE)
+    finally:
+        sql(f"begin; update public.students set institutional_email=null where student_id='{UNREGISTERED}';"
+            f"update public.students set institutional_email='a2-ci-head@hnu.edu.ph' where student_id='A2-CI-HEAD';"
+            f"update public.profiles set student_id='A2-CI-HEAD' where user_id='{HEAD}'; commit;")
     denied(DELEGATE,write(event,"A42-CI-DELEGATE",key,1,1,0,0,2,token="delegate:1:1",amount=10000),UNAVAILABLE)
     denied(DELEGATE,write(event,PARTIAL,key,1,1,2,0,2,token="delegate:1:2"),AUTH)
     denied(HEAD,write(event,PARTIAL,key,1,1,1,0,2),"Stale assessment revision")
@@ -189,6 +224,9 @@ def runtime():
     denied(HEAD,write(event,PARTIAL,key,1,1,2,0,3),STALE)
     denied(HEAD,write(event,PARTIAL,key,1,1,2,1,3),"Settlement already recorded")
     check("paid exact once",rpc(REGULAR,read(event))["status"]=="PAID" and len(history_rows())==1)
+    own_paid=rpc(DELEGATE,write(event,"A2-CI-HEAD",key,1,1,2,0,91,token="delegate:1:1",amount=10000))
+    denied(HEAD,write(event,"A2-CI-HEAD",key,1,1,2,1,92,reversal=1,reason="Self reversal"),UNAVAILABLE)
+    check("own student view remains independent",rpc(HEAD,read(event))["active_receipt"]["request_id"]==own_paid["request_id"])
     denied(DELEGATE,write(event,PARTIAL,key,1,1,2,1,3,token="delegate:1:1",reversal=1,reason="Erroneous entry"),UNAVAILABLE)
     # Payment fact survives the correction; race on a separate participant
     # demonstrates settlement-first against correction using the real event lock.
@@ -314,13 +352,10 @@ def runtime():
     sql(f"select pg_sleep_until({q(end_short)}::timestamptz);")
     denied(HEAD,write(event,UNREGISTERED,key,5,1,0,1,16,reversal=1,reason="Synthetic reversal"),PERIOD)
     check("expiry never reverses receipt",rpc(HEAD,read(event,UNREGISTERED))["settlement_revision"]=="1")
-    # Frozen evidence and A4.2 histories unchanged except the explicitly
-    # added independent dispute grant (not any dispute decision or scan).
+    # Frozen evidence and A4.2 histories unchanged.
     current=a43.snapshot(runtime=True)
-    frozen.pop(P+"a42_review_grants")
-    current.pop(P+"a42_review_grants")
     check("all original evidence, publication and dispute histories unchanged",current==frozen)
-    check("no duplicate active receipt",sql(f"select count(*)=7 from {P}a44_settlements;")=="t")
+    check("no duplicate active receipt",sql(f"select count(*)=8 from {P}a44_settlements;")=="t")
     for table in ("a44_settlement_grants","a44_settlements"):
         for expr in (f"delete from {P}{table};",f"update {P}{table} set request_id=request_id;",f"truncate {P}{table} cascade;"):
             try:

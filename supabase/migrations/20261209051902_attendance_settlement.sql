@@ -15,7 +15,7 @@ create table offline_b1_private.a44_settlement_grants (
   primary key(organization_id,user_id,revision),
   unique(actor_id,request_id),
   foreign key(organization_id,user_id) references public.organization_memberships(organization_id,user_id) on delete restrict,
-  check(actor_id<>user_id and actor_student_id<>target_student_id)
+  check(actor_id<>user_id and (not active or actor_student_id<>target_student_id))
 );
 create table offline_b1_private.a44_settlements (
   event_id uuid not null references offline_b1_private.a43_locks(event_id) on delete restrict,
@@ -58,6 +58,30 @@ create trigger a44_grants_immutable before update or delete or truncate on offli
   for each statement execute function offline_b1_private.a43_immutable();
 create trigger a44_settlements_immutable before update or delete or truncate on offline_b1_private.a44_settlements
   for each statement execute function offline_b1_private.a43_immutable();
+
+-- Also enforce the contiguous chain at the private insert boundary. The
+-- RPC already holds the event lock; this guards future private writers.
+create function offline_b1_private.a44_chain_guard() returns trigger
+language plpgsql set search_path='' as $$
+declare ev public.events%rowtype; prior offline_b1_private.a44_settlements%rowtype; assessment jsonb;
+begin
+  ev:=offline_b1_private.a42_event_lock(new.event_id);
+  select * into prior from offline_b1_private.a44_settlements x
+    where x.event_id=new.event_id and x.student_id=new.student_id order by x.revision desc limit 1;
+  assessment:=offline_b1_private.a42_projection(new.event_id,new.student_id,false)->'effective';
+  if new.organization_id<>ev.organization_id or new.revision<>coalesce(prior.revision,0)+1
+    or assessment is null or new.assessment_revision is distinct from (assessment->>'revision')::integer
+    or (new.action='record' and (prior.action='record' or new.amount_centavos is distinct from
+      (assessment->>'assessed_centavos')::bigint))
+    or (new.action='reverse' and (prior.action is distinct from 'record'
+      or new.reversed_revision is distinct from prior.revision or new.amount_centavos is distinct from prior.amount_centavos)) then
+    raise exception 'Invalid settlement history transition' using errcode='55000';
+  end if;
+  return new;
+end;
+$$;
+create trigger a44_chain_guard before insert on offline_b1_private.a44_settlements
+  for each row execute function offline_b1_private.a44_chain_guard();
 
 -- Independent capability. A grant is bound to membership revision AND exact
 -- linked identity; relinking a user cannot revive a different student's grant.
@@ -134,6 +158,10 @@ begin
   if not found then raise exception 'Settlement unavailable' using errcode='42501'; end if;
   token:=offline_b1_private.a43_lock_scope(p_organization_id,uid,false,true);
   sid:=offline_b1_private.a42_identity(uid);
+  if not exists(select 1 from public.organization_memberships m where m.organization_id=p_organization_id
+    and m.user_id=p_user_id and (not p_active or (m.active and m.role='staff'))) then
+    raise exception 'Settlement unavailable' using errcode='42501';
+  end if;
   if p_active then
     if offline_b1_private.a42_identity(p_user_id) is null then raise exception 'Settlement unavailable' using errcode='42501'; end if;
     target_sid:=offline_b1_private.a42_lock_identity(p_user_id);
@@ -347,7 +375,7 @@ end;
 $$;
 
 revoke all on offline_b1_private.a44_settlement_grants,offline_b1_private.a44_settlements from public,anon,authenticated,service_role;
-revoke all on function offline_b1_private.a44_authority(uuid,uuid),offline_b1_private.a44_nonself(uuid,text,uuid),
+revoke all on function offline_b1_private.a44_chain_guard(),offline_b1_private.a44_authority(uuid,uuid),offline_b1_private.a44_nonself(uuid,text,uuid),
   offline_b1_private.a44_lock_authority(uuid,uuid),offline_b1_private.a44_receipt(offline_b1_private.a44_settlements)
   from public,anon,authenticated,service_role;
 revoke all on function public.get_settlement_grant_v1(uuid,uuid),
