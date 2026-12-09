@@ -298,7 +298,7 @@ def runtime():
     sql(f"update auth.users set email_confirmed_at=null where id='{HEAD}';")
     denied(HEAD,report(event,rev=3),UNAVAILABLE)
     sql(f"update auth.users set email_confirmed_at=now() where id='{HEAD}';")
-    duplicate=a2.uid(16,1)
+    duplicate="a4500000-0000-4000-8000-000000000010"
     sql(f"insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at) "
         f"values('{duplicate}','00000000-0000-0000-0000-000000000000','authenticated','authenticated',"
         "'A2-CI-HEAD@hnu.edu.ph',now(),now(),now());")
