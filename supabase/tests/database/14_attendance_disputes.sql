@@ -26,7 +26,9 @@ select ok(not exists(
     'submit_attendance_dispute_v1(uuid,uuid,uuid,text)',
     'decide_attendance_dispute_v1(uuid,uuid,uuid,integer,text,text,text,boolean,boolean)',
     'list_my_effective_attendance_v1(integer,integer)','get_my_effective_attendance_v1(uuid)',
-    'list_event_disputes_v1(uuid,integer,integer)','get_event_dispute_v1(uuid,uuid)']) fn
+    'list_event_disputes_v1(uuid,integer,integer)','get_event_dispute_v1(uuid,uuid)',
+    'list_review_events_v1(uuid,integer,integer)','get_review_event_v1(uuid,uuid)',
+    'get_dispute_review_grant_v2(uuid,uuid)','get_event_dispute_escalation_v1(uuid,uuid,uuid)']) fn
   where has_function_privilege(role_name,'public.'||fn,'EXECUTE')
 ),'No anon/service_role RPC execution');
 select ok(not exists(
@@ -35,7 +37,9 @@ select ok(not exists(
     'submit_attendance_dispute_v1(uuid,uuid,uuid,text)',
     'decide_attendance_dispute_v1(uuid,uuid,uuid,integer,text,text,text,boolean,boolean)',
     'list_my_effective_attendance_v1(integer,integer)','get_my_effective_attendance_v1(uuid)',
-    'list_event_disputes_v1(uuid,integer,integer)','get_event_dispute_v1(uuid,uuid)']) fn
+    'list_event_disputes_v1(uuid,integer,integer)','get_event_dispute_v1(uuid,uuid)',
+    'list_review_events_v1(uuid,integer,integer)','get_review_event_v1(uuid,uuid)',
+    'get_dispute_review_grant_v2(uuid,uuid)','get_event_dispute_escalation_v1(uuid,uuid,uuid)']) fn
   where not has_function_privilege('authenticated','public.'||fn,'EXECUTE')
 ),'Explicit authenticated RPC grants');
 set local role authenticated;
@@ -44,6 +48,11 @@ select throws_ok($t$select public.list_my_effective_attendance_v1()$t$,'42501','
 select throws_ok($t$select public.get_my_effective_attendance_v1('a4200000-0000-4000-8000-000000000002')$t$,'42501','Dispute unavailable','Unknown event');
 select throws_ok($t$select public.list_my_effective_attendance_v1(101,0)$t$,'22023','Invalid dispute page','Bounded page');
 select throws_ok($t$select public.list_event_disputes_v1('a4200000-0000-4000-8000-000000000002')$t$,'42501','Dispute unavailable','Unknown scoped event');
+select throws_ok($t$select public.list_review_events_v1('a4200000-0000-4000-8000-000000000002')$t$,'42501','Dispute unavailable','Unknown review org');
+select throws_ok($t$select public.list_review_events_v1('a4200000-0000-4000-8000-000000000002',101,0)$t$,'22023','Invalid dispute page','Review page bounded');
+select throws_ok($t$select public.get_review_event_v1('a4200000-0000-4000-8000-000000000002','a4200000-0000-4000-8000-000000000003')$t$,'42501','Dispute unavailable','Unknown review event');
+select throws_ok($t$select public.get_dispute_review_grant_v2('a4200000-0000-4000-8000-000000000002','a4200000-0000-4000-8000-000000000003')$t$,'42501','Dispute unavailable','Unknown grant scope');
+select throws_ok($t$select public.get_event_dispute_escalation_v1('a4200000-0000-4000-8000-000000000002','a4200000-0000-4000-8000-000000000003','a4200000-0000-4000-8000-000000000004')$t$,'42501','Dispute unavailable','Unknown escalation case');
 reset role;
 select * from finish();
 rollback;
