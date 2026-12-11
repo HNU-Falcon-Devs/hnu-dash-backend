@@ -133,7 +133,7 @@ def upgrade(mode):
         reads=[(REGULAR,a4.detail(event)),(REGULAR,a42.effective(event)),
             (HEAD,a42.review_detail(event,sub["dispute_id"])),(HEAD,a43.lock_read(event)),
             (HEAD,a43.schedule_read()),(REGULAR,a43.history(event,PARTIAL)),(REGULAR,a44.read(event)),
-            (HEAD,a44.grant_read())]
+            (HEAD,a44.grant_read()),(HEAD,a42.get_grant()),(DELEGATE,a42.listing(event))]
         path.write_text(json.dumps(dict(event=event,snapshot=snapshot(),legacy=legacy,
             receipts=[(HEAD,g,gr),(REGULAR,sx,sub),(DELEGATE,dx,dec),(HEAD,lx,locked),
                 *period,(HEAD,sg,sgr),(DELEGATE,wx,paid),(HEAD,rx,reversed_record),(HEAD,wx2,paid2),(HEAD,cx,corr)],
@@ -149,6 +149,18 @@ def upgrade(mode):
             check("prior creation/finalization replay exact",rpc(actor,expr)==receipt)
         for actor,expr,receipt in before["reads"]:
             check("prior read wire exact",rows(actor,expr)==receipt)
+        # The same populated pre-A4.5 upgrade also traverses the new
+        # additive consumer-read migration. Historical v1 reads above remain exact.
+        event=before["event"]
+        item=rpc(DELEGATE,a42.review_event(event))
+        check("populated upgrade preserves locked review event",
+              item["administrative_state"]=="LOCKED" and item in rpc(DELEGATE,a42.review_events())["items"])
+        a42.assert_grant_state(HEAD,DELEGATE,True,"1")
+        disputes=rpc(DELEGATE,a42.listing(event))["items"]
+        check("populated rejected dispute remains visible",len(disputes)==1 and disputes[0]["status"]=="REJECTED")
+        a42.assert_escalation(DELEGATE,event,disputes[0]["dispute_id"],2,False)
+        a42.denied(ADMIN,a42.escalation_read(event,disputes[0]["dispute_id"]),a42.UNAVAILABLE)
+        check("new reads preserve populated prior histories",snapshot()==before["snapshot"])
         result=rpc(HEAD,report(before["event"]))
         verify(result); compare_source(result); audit_matches(result)
         check("populated reversal and active receipt retained",len(result["settlements"])==3

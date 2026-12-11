@@ -132,6 +132,31 @@ def grant(active,rev,n,membership=1,target=DELEGATE,head=1,org=ORG):
 def get_grant(target=DELEGATE,org=ORG):
     return f"public.get_dispute_review_grant_v1('{org}','{target}')"
 
+def review_events(org=ORG,limit=100,offset=0):
+    return f"public.list_review_events_v1('{org}',{limit},{offset})"
+
+def review_event(event,org=ORG):
+    return f"public.get_review_event_v1('{org}','{event}')"
+
+def grant_state(target=DELEGATE,org=ORG):
+    return f"public.get_dispute_review_grant_v2('{org}','{target}')"
+
+def escalation_read(event,dispute,org=ORG):
+    return f"public.get_event_dispute_escalation_v1('{org}','{event}','{dispute}')"
+
+def assert_grant_state(head,target,recorded,recorded_membership,org=ORG):
+    old=rpc(head,get_grant(target,org))
+    extended=rpc(head,grant_state(target,org))
+    check("grant v2 exact v1 complement",
+          extended==dict(old,recorded_active=recorded,recorded_membership_revision=recorded_membership))
+    return extended
+
+def assert_escalation(actor,event,dispute,revision,eligible,org=ORG):
+    check("explicit case escalation fence",
+          rpc(actor,escalation_read(event,dispute,org))==dict(
+              organization_id=org,event_id=event,dispute_id=dispute,revision=revision,
+              eligible=eligible,escalation_authority_token="admin" if eligible else None))
+
 def submit(event,cp,n,reason="Synthetic factual reason"):
     return f"public.submit_attendance_dispute_v1('{event}','{cp}','{a2.uid(9,n)}',{q(reason)})"
 
@@ -228,6 +253,7 @@ def injected_failure(table,actor,expr,check_sql):
 
 def runtime():
     setup_actors()
+    check("authorized empty review organization",rpc(HEAD,review_events())==dict(organization_id=ORG,authority_token="head:1",items=[]))
     old,oc1,oc2=published(20,[])
     sql(f"insert into {P}a4_enabled_organizations values('{ORG}');")
     event,c1,c2=published(21,[("A2-CI-HEAD",1),("A2-CI-PARTIAL",2),("A2-CI-PRESENT",1),("A2-CI-PRESENT",2)],True)
@@ -250,11 +276,20 @@ def runtime():
     denied(HEAD,grant(True,0,1,target=HEAD),UNAVAILABLE)
     check("all unauthorized grant attempts leave history empty",no_new_rows())
     check("head gets initial guarded revisions",rpc(HEAD,get_grant())==dict(organization_id=ORG,user_id=DELEGATE,head_revision="1",membership_revision="1",revision="0",active=False))
+    assert_grant_state(HEAD,DELEGATE,None,None)
+    denied(ADMIN,grant_state(),UNAVAILABLE)
+    denied(DELEGATE,grant_state(),UNAVAILABLE)
+    denied(HEAD,grant_state(HEAD),UNAVAILABLE)
+    denied(HEAD,grant_state(DELEGATE,a2.OTHER),UNAVAILABLE)
     g=rpc(HEAD,grant(True,0,1))
+    assert_grant_state(HEAD,DELEGATE,True,"1")
     b1.same_receipt(g,rpc(HEAD,grant(True,0,1)))
     denied(HEAD,grant(False,0,1),"Dispute request conflicts")
     check("grant revision and authority",g["revision"]=="1" and rpc(DELEGATE,listing(event))["authority_token"]=="delegate:1:1")
     check("grant does not assign scanner",sql(f"select not exists(select 1 from public.event_staff where staff_user_id='{DELEGATE}');")=="t")
+    check("authorized empty dispute list retains exact event binding",
+          rpc(DELEGATE,listing(second))==dict(event_id=second,authority_token="delegate:1:1",items=[])
+          and rpc(DELEGATE,review_event(second))["organization_id"]==ORG)
     denied(DELEGATE,grant(True,0,1,target=STAFF),UNAVAILABLE)
     check("onward delegation denial leaves only authorized grant",sql(f"select count(*) from {P}a42_review_grants;")=="1")
 
@@ -310,6 +345,26 @@ def runtime():
     ordinary=decide(event,rid,1,"delegate:1:1","REJECTED")
     rejection=blocked("review-first",DELEGATE,ordinary,HEAD,grant(False,1,2))
     b1.same_receipt(rejection,rpc(DELEGATE,ordinary))
+    assert_escalation(ADMIN,event,rid,2,True)
+    assert_escalation(HEAD,event,rid,2,False)
+    assert_escalation(HEAD,event,aid,1,False)
+    denied(NONSTUDENT,escalation_read(event,rid),UNAVAILABLE)
+    denied(ADMIN,escalation_read(event,mid),UNAVAILABLE)
+    denied(ADMIN,escalation_read(second,rid),UNAVAILABLE)
+    denied(ADMIN,escalation_read(event,rid,a2.OTHER),UNAVAILABLE)
+    # A dual-role Head must retain the old ordinary token while the new
+    # case-specific read independently supplies the exact Admin fence.
+    ordinary_detail=rpc(HEAD,review_detail(event,rid))
+    sql(f"insert into public.platform_admins(user_id) values('{HEAD}');")
+    try:
+        check("dual-role old case read unchanged",rpc(HEAD,review_detail(event,rid))==ordinary_detail
+              and ordinary_detail["authority_token"]=="head:1")
+        assert_escalation(HEAD,event,rid,2,True)
+        assert_escalation(HEAD,event,aid,1,False)
+        denied(HEAD,escalation_read(event,hid),UNAVAILABLE)
+    finally:
+        sql(f"delete from public.platform_admins where user_id='{HEAD}';")
+    assert_escalation(HEAD,event,rid,2,False)
     check("Admin discovers only ordinary rejection",
           [x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]]==[rid]
           and rpc(ADMIN,review_detail(event,rid))["authority_token"]=="admin")
@@ -317,6 +372,9 @@ def runtime():
     denied(ADMIN,review_detail(event,hid),UNAVAILABLE)
     denied(ADMIN,review_detail(second,rid),UNAVAILABLE)
     revoked=rpc(HEAD,grant(False,1,2))
+    assert_grant_state(HEAD,DELEGATE,False,"1")
+    denied(DELEGATE,review_events(),UNAVAILABLE)
+    denied(DELEGATE,review_event(event),UNAVAILABLE)
     b1.same_receipt(revoked,rpc(HEAD,grant(False,1,2)))
     denied(DELEGATE,ordinary,UNAVAILABLE)
     denied(HEAD,grant(True,0,1),"Stale review grant")
@@ -331,6 +389,10 @@ def runtime():
         check("membership tenure changed",result["status"]=="updated" and result["membership"]["revision"]==str(rev+1))
         denied(DELEGATE,listing(event),UNAVAILABLE)
     check("rejoined membership does not revive old grant",not rpc(HEAD,get_grant())["active"])
+    stale=assert_grant_state(HEAD,DELEGATE,True,"1")
+    check("recorded grant stays active but ineffective",stale["active"] is False and stale["membership_revision"]=="3" and stale["revision"]=="5")
+    denied(DELEGATE,review_events(),UNAVAILABLE)
+    denied(DELEGATE,review_event(event),UNAVAILABLE)
     denied(HEAD,grant(True,4,5),"Stale review grant")
     rpc(HEAD,grant(True,5,6,membership=3))
     check("fresh grant binds new tenure",rpc(DELEGATE,listing(event))["authority_token"]=="delegate:3:6")
@@ -366,6 +428,16 @@ def runtime():
         escal=decide(event,rid,5,"admin","APPROVED_ATTENDANCE_CORRECTION",2,True)
         escalation=blocked("competing-escalation",ADMIN,escal,ADMIN,decide(event,rid,6,"admin","APPROVED_EXCUSE",2,True))
         b1.same_receipt(escalation,rpc(ADMIN,escal))
+        assert_escalation(HEAD,event,rid,3,False)
+        assert_escalation(HEAD,event,aid,2,False)
+        sql(f"insert into public.platform_admins(user_id) values('{HEAD}');")
+        try:
+            assert_escalation(HEAD,event,rid,3,False)
+            assert_escalation(HEAD,event,aid,2,False)
+        finally:
+            sql(f"delete from public.platform_admins where user_id='{HEAD}';")
+        denied(ADMIN,escalation_read(event,rid),UNAVAILABLE)
+        denied(ADMIN,escalation_read(event,aid),UNAVAILABLE)
         denied(ADMIN,review_detail(event,rid),UNAVAILABLE)
         denied(ADMIN,listing(event),UNAVAILABLE)
         denied(ADMIN,decide(event,rid,6,"admin","APPROVED_EXCUSE",2,True),"Stale dispute decision")
@@ -428,7 +500,8 @@ def runtime():
         else:
             raise AssertionError("history delete allowed")
     check("all original frozen evidence, publications and receipts unchanged",snapshot(runtime=True)==original)
-    r2_admin_boundaries(event,second,hid,did,mid)
+    other_event=r2_admin_boundaries(event,second,hid,did,mid)
+    consumer_discovery(old,event,second,other_event,rid)
 
 def r2_admin_boundaries(event,second,hid,did,mid):
     # Separate actually published other-organization case; reuse accepted
@@ -466,6 +539,7 @@ def r2_admin_boundaries(event,second,hid,did,mid):
     check("Admin sees ordinary rejection but not own rejection or ordinary pending cases",
           [x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]]==[did])
     denied(ADMIN,review_detail(event,mid),UNAVAILABLE)
+    denied(ADMIN,escalation_read(event,mid),UNAVAILABLE)
 
     # Ambiguous, unlinked/unconfirmed and inactive/stale designations do not
     # turn the Head's proven conflict into an Admin fallback.
@@ -511,6 +585,8 @@ def r2_admin_boundaries(event,second,hid,did,mid):
     check("only verified conflict and ordinary rejection visible to Admin",
           {x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]}=={hid,did}
           and rpc(ADMIN,review_detail(event,hid))["authority_token"]=="admin")
+    assert_escalation(ADMIN,event,hid,1,False)
+    assert_escalation(ADMIN,event,did,2,True)
     check("Admin page filters before pagination",
           len(rpc(ADMIN,listing(event,1,0))["items"])==1
           and len(rpc(ADMIN,listing(event,1,1))["items"])==1
@@ -560,6 +636,118 @@ def r2_admin_boundaries(event,second,hid,did,mid):
     check("conflict history remains immutable after eligibility change",
           sql(f"select count(*)=1 and min(revision)=2 from {P}a42_decisions where dispute_id='{hid}';")=="t")
     check("R2 original evidence and publication snapshots unchanged",snapshot(runtime=True)==before)
+    assert_escalation(DELEGATE,event,hid,2,False)
+    denied(ADMIN,escalation_read(event,hid),UNAVAILABLE)
+    return oe
+
+def consumer_discovery(old,event,second,other_event,dispute):
+    # This actor is linked and granted only after the two published rosters
+    # exist. No scanner assignment or participation is manufactured.
+    reviewer=a2.uid(1,16)
+    student="A42-CI-REVIEW-ONLY"
+    draft,_,_,_,_=a2.setup(24)
+    sql(f"insert into public.students(student_id,full_name,program_code,year_level) "
+        f"values('{student}','Synthetic review only','OTHER',3);")
+    a4.identity(reviewer,"a42-ci-review-only@hnu.edu.ph",student)
+    sql(f"insert into public.organization_memberships(organization_id,user_id,role,granted_by) "
+        f"values('{ORG}','{reviewer}','staff','{ADMIN}'),('{a2.OTHER}','{reviewer}','staff','{ADMIN}');")
+    check("review-only no own results, assignment or frozen roster participation",
+          rows(reviewer,"public.list_my_effective_attendance_v1()")==[]
+          and sql(f"select not exists(select 1 from public.event_staff where staff_user_id='{reviewer}') "
+                  f"and not exists(select 1 from public.event_roster where student_id='{student}');")=="t")
+    for actor in (reviewer,STAFF,REGULAR,ADMIN,NONSTUDENT,EMPTY):
+        denied(actor,review_events(),UNAVAILABLE)
+        denied(actor,review_event(event),UNAVAILABLE)
+    assert_grant_state(HEAD,reviewer,None,None)
+    admitted=grant(True,0,200,target=reviewer,head=5)
+    first=rpc(HEAD,admitted)
+    b1.same_receipt(first,rpc(HEAD,admitted))
+    assert_grant_state(HEAD,reviewer,True,"1")
+
+    def evidence():
+        return dict(original=snapshot(),history=[
+            json.loads(sql(f"select coalesce(jsonb_agg(to_jsonb(x) order by to_jsonb(x)::text collate \"C\"),'[]') from {P}{table} x;"))
+            for table in ("a42_review_grants","a42_disputes","a42_decisions","a43_locks")])
+
+    before=evidence()
+    page=rpc(reviewer,review_events())
+    expected=json.loads(sql(f"select jsonb_agg(e.id order by p.published_at desc,e.id desc) "
+        f"from public.events e join {P}a4_publications p on p.event_id=e.id where e.organization_id='{ORG}';"))
+    check("ordinary scoped discovery exact ordered published IDs",
+          set(page)=={"organization_id","authority_token","items"}
+          and page["organization_id"]==ORG and page["authority_token"]=="delegate:1:1"
+          and [x["event_id"] for x in page["items"]]==expected and set(expected)=={event,second})
+    fields={"event_id","organization_id","organization_name","title","published_at","grace_days",
+            "dispute_deadline","capture_state","administrative_state","authority_token"}
+    for item in page["items"]:
+        check("minimal event projection and exact direct binding",
+              set(item)==fields and item["organization_id"]==ORG and item["organization_name"]=="A2 CI synthetic"
+              and item["capture_state"]=="FINALIZED" and item["administrative_state"]=="UNLOCKED"
+              and item["authority_token"]==page["authority_token"]
+              and item==rpc(reviewer,review_event(item["event_id"])))
+        expected_item=json.loads(sql(f"select jsonb_build_object('title',e.title,'published_at',p.published_at,"
+            f"'grace_days',p.grace_days,'dispute_deadline',p.dispute_deadline) from public.events e "
+            f"join {P}a4_publications p on p.event_id=e.id where e.id='{item['event_id']}';"))
+        check("discovery publication/title exact",all(item[k]==v for k,v in expected_item.items()))
+    check("scope survives empty subsequent page",
+          rpc(reviewer,review_events(limit=1,offset=0))["items"]+rpc(reviewer,review_events(limit=1,offset=1))["items"]==page["items"]
+          and rpc(reviewer,review_events(limit=1,offset=2))==dict(page,items=[]))
+    for limit,offset in ((0,0),(101,0),(1,-1),("null",0),(1,"null")):
+        denied(reviewer,review_events(limit=limit,offset=offset),"Invalid dispute page")
+    for unavailable in (old,draft,other_event,a2.uid(9,999)):
+        denied(reviewer,review_event(unavailable),UNAVAILABLE)
+    denied(reviewer,review_events(a2.OTHER),UNAVAILABLE)
+    denied(reviewer,review_event(other_event,a2.OTHER),UNAVAILABLE)
+    denied(reviewer,escalation_read(event,dispute,a2.OTHER),UNAVAILABLE)
+    check("review-only delegate reaches existing nonself case",
+          rpc(reviewer,review_detail(event,dispute))["authority_token"]==page["authority_token"])
+    assert_escalation(reviewer,event,dispute,3,False)
+    check("consumer reads and denials leave original evidence and history exact",evidence()==before)
+
+    foreign_grant=grant(True,0,201,target=reviewer,head=1,org=a2.OTHER)
+    rpc(STAFF,foreign_grant)
+    check("multi-org membership does not union discovery",
+          [x["event_id"] for x in rpc(reviewer,review_events(a2.OTHER))["items"]]==[other_event]
+          and rpc(reviewer,review_events())==page
+          and rpc(reviewer,review_event(other_event,a2.OTHER))["organization_id"]==a2.OTHER)
+    denied(reviewer,review_event(other_event),UNAVAILABLE)
+    denied(reviewer,review_event(event,a2.OTHER),UNAVAILABLE)
+    sql(f"update public.organizations set active=false where id='{ORG}';")
+    try:
+        denied(reviewer,review_events(),UNAVAILABLE)
+        denied(reviewer,review_event(event),UNAVAILABLE)
+        check("inactive organization does not affect independent grant",
+              rpc(reviewer,review_event(other_event,a2.OTHER))["authority_token"]=="delegate:1:1")
+    finally:
+        sql(f"update public.organizations set active=true where id='{ORG}';")
+    check("active organization restored",rpc(reviewer,review_events())==page)
+    # Invalid linked identity defeats both grants; recorded history persists.
+    sql(f"update auth.users set email_confirmed_at=null where id='{reviewer}';")
+    try:
+        check("ineffective identity retains recorded designation",
+              assert_grant_state(HEAD,reviewer,True,"1")["active"] is False)
+        for org,ev in ((ORG,event),(a2.OTHER,other_event)):
+            denied(reviewer,review_events(org),UNAVAILABLE)
+            denied(reviewer,review_event(ev,org),UNAVAILABLE)
+    finally:
+        sql(f"update auth.users set email_confirmed_at=now() where id='{reviewer}';")
+    check("verified identity restores same live grant",rpc(reviewer,review_events())==page)
+    for active,rev in ((False,1),(True,2)):
+        check("review-only membership tenure transition",rpc(HEAD,
+              f"public.update_head_staff('{ORG}','{reviewer}',{str(active).lower()},{rev})")["status"]=="updated")
+        denied(reviewer,review_events(),UNAVAILABLE)
+        denied(reviewer,review_event(event),UNAVAILABLE)
+        check("independent other-org grant retained",rpc(reviewer,review_event(other_event,a2.OTHER))["authority_token"]=="delegate:1:1")
+    stale=assert_grant_state(HEAD,reviewer,True,"1")
+    check("stale designation identified for explicit revocation",
+          stale["active"] is False and stale["membership_revision"]=="3" and stale["revision"]=="1")
+    revoke=grant(False,1,202,membership=3,target=reviewer,head=5)
+    receipt=rpc(HEAD,revoke)
+    b1.same_receipt(receipt,rpc(HEAD,revoke))
+    check("recorded revoke remains ineffective",
+          assert_grant_state(HEAD,reviewer,False,"3")["active"] is False)
+    denied(reviewer,review_events(),UNAVAILABLE)
+    denied(reviewer,review_event(event),UNAVAILABLE)
 
 if __name__=="__main__":
     mode=sys.argv[1] if len(sys.argv)==2 else ""

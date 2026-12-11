@@ -213,6 +213,9 @@ def runtime():
     rejected=blocked("decision-first",HEAD,rej,ADMIN,lock(event,1))
     check("ordinary rejection no longer pending",rejected["status"]=="REJECTED")
     check("ordinary rejection eligible before lock",rpc(ADMIN,a42.review_detail(event,rid))["authority_token"]=="admin")
+    a42.assert_escalation(ADMIN,event,rid,2,True)
+    a42.assert_escalation(HEAD,event,rid,2,False)
+    check("ordinary reviewer sees unlocked publication",rpc(DELEGATE,a42.review_event(event))["administrative_state"]=="UNLOCKED")
     escalated=blocked("escalation-first",ADMIN,esc,HEAD,lock(second,2))
     original=snapshot(runtime=True)
     a42.injected_failure("a43_locks",HEAD,lock(event,1),
@@ -243,6 +246,21 @@ def runtime():
           and rpc(DELEGATE,lock_read(event))["status"]=="LOCKED"
           and snapshot(runtime=True)==original)
     check("Head review history still available",rpc(HEAD,a42.review_detail(event,rid))["status"]=="REJECTED")
+    locked_item=rpc(DELEGATE,a42.review_event(event))
+    check("locked ordinary discovery and historical direct binding",
+          locked_item["capture_state"]=="FINALIZED" and locked_item["administrative_state"]=="LOCKED"
+          and locked_item in rpc(DELEGATE,a42.review_events())["items"]
+          and rpc(DELEGATE,a42.review_detail(event,rid))["status"]=="REJECTED")
+    a42.assert_escalation(HEAD,event,rid,2,False)
+    denied(ADMIN,a42.escalation_read(event,rid),a42.UNAVAILABLE)
+    denied(ADMIN,a42.review_event(event),a42.UNAVAILABLE)
+    sql(f"insert into public.platform_admins(user_id) values('{HEAD}');")
+    try:
+        a42.assert_escalation(HEAD,event,rid,2,False)
+        check("dual-role locked history remains ordinary",rpc(HEAD,a42.review_detail(event,rid))["authority_token"]=="head:1")
+    finally:
+        sql(f"delete from public.platform_admins where user_id='{HEAD}';")
+    check("discovery and eligibility do not mutate locked evidence",snapshot(runtime=True)==original)
 
     check("season default off",rpc(ADMIN,"public.get_clearance_season_v1()")=={"season":None,"revision":"0"})
     denied(HEAD,"public.get_clearance_season_v1()",UNAVAILABLE)
