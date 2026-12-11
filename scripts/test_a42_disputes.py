@@ -253,6 +253,7 @@ def injected_failure(table,actor,expr,check_sql):
 
 def runtime():
     setup_actors()
+    check("authorized empty review organization",rpc(HEAD,review_events())==dict(organization_id=ORG,authority_token="head:1",items=[]))
     old,oc1,oc2=published(20,[])
     sql(f"insert into {P}a4_enabled_organizations values('{ORG}');")
     event,c1,c2=published(21,[("A2-CI-HEAD",1),("A2-CI-PARTIAL",2),("A2-CI-PRESENT",1),("A2-CI-PRESENT",2)],True)
@@ -286,6 +287,9 @@ def runtime():
     denied(HEAD,grant(False,0,1),"Dispute request conflicts")
     check("grant revision and authority",g["revision"]=="1" and rpc(DELEGATE,listing(event))["authority_token"]=="delegate:1:1")
     check("grant does not assign scanner",sql(f"select not exists(select 1 from public.event_staff where staff_user_id='{DELEGATE}');")=="t")
+    check("authorized empty dispute list retains exact event binding",
+          rpc(DELEGATE,listing(second))==dict(event_id=second,authority_token="delegate:1:1",items=[])
+          and rpc(DELEGATE,review_event(second))["organization_id"]==ORG)
     denied(DELEGATE,grant(True,0,1,target=STAFF),UNAVAILABLE)
     check("onward delegation denial leaves only authorized grant",sql(f"select count(*) from {P}a42_review_grants;")=="1")
 
@@ -426,6 +430,12 @@ def runtime():
         b1.same_receipt(escalation,rpc(ADMIN,escal))
         assert_escalation(HEAD,event,rid,3,False)
         assert_escalation(HEAD,event,aid,2,False)
+        sql(f"insert into public.platform_admins(user_id) values('{HEAD}');")
+        try:
+            assert_escalation(HEAD,event,rid,3,False)
+            assert_escalation(HEAD,event,aid,2,False)
+        finally:
+            sql(f"delete from public.platform_admins where user_id='{HEAD}';")
         denied(ADMIN,escalation_read(event,rid),UNAVAILABLE)
         denied(ADMIN,escalation_read(event,aid),UNAVAILABLE)
         denied(ADMIN,review_detail(event,rid),UNAVAILABLE)
@@ -529,6 +539,7 @@ def r2_admin_boundaries(event,second,hid,did,mid):
     check("Admin sees ordinary rejection but not own rejection or ordinary pending cases",
           [x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]]==[did])
     denied(ADMIN,review_detail(event,mid),UNAVAILABLE)
+    denied(ADMIN,escalation_read(event,mid),UNAVAILABLE)
 
     # Ambiguous, unlinked/unconfirmed and inactive/stale designations do not
     # turn the Head's proven conflict into an Admin fallback.
@@ -574,6 +585,8 @@ def r2_admin_boundaries(event,second,hid,did,mid):
     check("only verified conflict and ordinary rejection visible to Admin",
           {x["dispute_id"] for x in rpc(ADMIN,listing(event))["items"]}=={hid,did}
           and rpc(ADMIN,review_detail(event,hid))["authority_token"]=="admin")
+    assert_escalation(ADMIN,event,hid,1,False)
+    assert_escalation(ADMIN,event,did,2,True)
     check("Admin page filters before pagination",
           len(rpc(ADMIN,listing(event,1,0))["items"])==1
           and len(rpc(ADMIN,listing(event,1,1))["items"])==1
@@ -624,6 +637,7 @@ def r2_admin_boundaries(event,second,hid,did,mid):
           sql(f"select count(*)=1 and min(revision)=2 from {P}a42_decisions where dispute_id='{hid}';")=="t")
     check("R2 original evidence and publication snapshots unchanged",snapshot(runtime=True)==before)
     assert_escalation(DELEGATE,event,hid,2,False)
+    denied(ADMIN,escalation_read(event,hid),UNAVAILABLE)
     return oe
 
 def consumer_discovery(old,event,second,other_event,dispute):
@@ -698,6 +712,15 @@ def consumer_discovery(old,event,second,other_event,dispute):
           and rpc(reviewer,review_event(other_event,a2.OTHER))["organization_id"]==a2.OTHER)
     denied(reviewer,review_event(other_event),UNAVAILABLE)
     denied(reviewer,review_event(event,a2.OTHER),UNAVAILABLE)
+    sql(f"update public.organizations set active=false where id='{ORG}';")
+    try:
+        denied(reviewer,review_events(),UNAVAILABLE)
+        denied(reviewer,review_event(event),UNAVAILABLE)
+        check("inactive organization does not affect independent grant",
+              rpc(reviewer,review_event(other_event,a2.OTHER))["authority_token"]=="delegate:1:1")
+    finally:
+        sql(f"update public.organizations set active=true where id='{ORG}';")
+    check("active organization restored",rpc(reviewer,review_events())==page)
     # Invalid linked identity defeats both grants; recorded history persists.
     sql(f"update auth.users set email_confirmed_at=null where id='{reviewer}';")
     try:

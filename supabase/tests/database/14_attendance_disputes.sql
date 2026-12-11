@@ -42,6 +42,12 @@ select ok(not exists(
     'get_dispute_review_grant_v2(uuid,uuid)','get_event_dispute_escalation_v1(uuid,uuid,uuid)']) fn
   where not has_function_privilege('authenticated','public.'||fn,'EXECUTE')
 ),'Explicit authenticated RPC grants');
+select ok((select count(*)=4 and bool_and(p.provolatile='s' and p.prosecdef
+  and 'search_path=""'=any(p.proconfig) and 'TimeZone=UTC'=any(p.proconfig))
+  from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+  where n.nspname='public' and p.proname in (
+    'list_review_events_v1','get_review_event_v1','get_dispute_review_grant_v2',
+    'get_event_dispute_escalation_v1')),'Consumer reads use stable restricted definer settings');
 set local role authenticated;
 select set_config('request.jwt.claim.sub','a4200000-0000-4000-8000-000000000001',true);
 select throws_ok($t$select public.list_my_effective_attendance_v1()$t$,'42501','Dispute unavailable','Unknown identity');
