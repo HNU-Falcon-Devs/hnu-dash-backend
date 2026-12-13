@@ -162,6 +162,34 @@ def runtime():
         a43.age(e)
         rpc(HEAD,a43.lock(e,1 if e==event else 2))
     frozen=a43.snapshot(runtime=True)
+    before_read=snapshot()
+    selected=a43.clearance_read(event,PARTIAL)
+    a43.assert_clearance_projection(event,PARTIAL,REGULAR)
+    a43.assert_clearance_projection(foreign,PARTIAL,REGULAR,org=other,head=STAFF)
+    for actor in (ADMIN,NONSTUDENT,DELEGATE,STAFF,REGULAR,EMPTY):
+        denied(actor,selected,a43.UNAVAILABLE)
+    for expr in (a43.clearance_read(foreign,PARTIAL),a43.clearance_read(foreign,PARTIAL,other),
+                 a43.clearance_read(event,PARTIAL,other),a43.clearance_read(event,"A2-CI-HEAD"),
+                 a43.clearance_read(event,"A2-CI-EXCLUDED"),a43.clearance_read(event,"UNKNOWN-SYNTHETIC"),
+                 a43.clearance_read(a2.uid(3,99),PARTIAL),a43.clearance_read(old,PARTIAL),
+                 a43.clearance_read(third,PARTIAL)):
+        denied(HEAD,expr,a43.UNAVAILABLE)
+    unregistered=rpc(HEAD,a43.clearance_read(event,UNREGISTERED))
+    check("W-F04 unregistered frozen target and both required missed slots",
+          unregistered["student_id"]==UNREGISTERED and unregistered["effective"]["assessed_centavos"]==5000
+          and unregistered["effective"]["revision"]==0
+          and len(unregistered["checkpoints"])==2
+          and all(x["required"] and x["disposition"]=="missed" for x in unregistered["checkpoints"])
+          and sql(f"select not exists(select 1 from public.profiles where student_id='{UNREGISTERED}');")=="t")
+    sql(f"insert into public.platform_admins(user_id) values('{HEAD}');")
+    try:
+        a43.assert_clearance_projection(event,PARTIAL,REGULAR)
+        denied(HEAD,a43.clearance_read(foreign,PARTIAL,other),a43.UNAVAILABLE)
+    finally:
+        sql(f"delete from public.platform_admins where user_id='{HEAD}';")
+    check("W-F04 reads and denials preserve prior rows and settlement defaults",
+          snapshot()==before_read and history_rows()==[]
+          and sql(f"select not exists(select 1 from {P}a44_settlement_grants);")=="t")
     key,start,end,_=open_period()
     initial=write(event,PARTIAL,key,1,1,2,0,1,token="delegate:1:1",reference="SYNTHETIC-BOOK-1")
     # Dispute-review permission is independent of settlement capability.
@@ -188,6 +216,7 @@ def runtime():
     b1.same_receipt(g,rpc(HEAD,grant(True,0,1)))
     denied(HEAD,grant(False,0,1),CONFLICT)
     check("explicit separate grant active",rpc(HEAD,grant_read())["active"])
+    denied(DELEGATE,selected,a43.UNAVAILABLE)
     # Privileged disposable relink fixture tests original submitting actor
     # recusal independently of current linked student ID; restore in finally.
     sql(f"begin; update public.students set institutional_email=null where student_id='A2-CI-HEAD';"
@@ -196,6 +225,9 @@ def runtime():
     try:
         denied(HEAD,write(event,"A2-CI-HEAD",key,1,1,2,0,90,amount=10000),UNAVAILABLE)
         denied(HEAD,read(event,"A2-CI-HEAD"),UNAVAILABLE)
+        denied(HEAD,a43.clearance_read(event,"A2-CI-HEAD"),a43.UNAVAILABLE)
+        denied(HEAD,a43.clearance_read(event,UNREGISTERED),a43.UNAVAILABLE)
+        a43.assert_clearance_projection(event,PARTIAL,REGULAR)
     finally:
         sql(f"begin; update public.students set institutional_email=null where student_id='{UNREGISTERED}';"
             f"update public.students set institutional_email='a2-ci-head@hnu.edu.ph' where student_id='A2-CI-HEAD';"

@@ -68,6 +68,18 @@ def correction(event,student,cp,disposition,key,srev,rev,erev,n,head=1,reason="S
 def history(event,student):
     return f"public.get_clearance_corrections_v1('{event}',{q(student)})"
 
+def clearance_read(event,student,org=ORG):
+    return f"public.get_locked_attendance_effective_v1('{org}','{event}',{q(student)})"
+
+def assert_clearance_projection(event,student,owner,org=ORG,head=HEAD):
+    item=rpc(head,clearance_read(event,student,org))
+    own=rpc(owner,a42.effective(event))
+    keys=("checkpoint_id","checkpoint_label","required","accepted_evidence","disposition","rate_centavos","revision")
+    check("W-F04 exact scope, canonical summary and slot allowlist",
+          item==dict(organization_id=org,event_id=event,student_id=student,effective=own["effective"],
+                    checkpoints=[{k:x[k] for k in keys} for x in own["checkpoints"]]))
+    return item
+
 def age(event):
     # Test-only privileged fixture, same guard restoration as A4.2. Unlike
     # A4.2 temporary aging, this represents the elapsed deadline of the
@@ -260,6 +272,9 @@ def runtime():
         check("dual-role locked history remains ordinary",rpc(HEAD,a42.review_detail(event,rid))["authority_token"]=="head:1")
     finally:
         sql(f"delete from public.platform_admins where user_id='{HEAD}';")
+    selected=assert_clearance_projection(second,"A2-CI-PARTIAL",REGULAR)
+    check("W-F04 escalated excuse visible before any clearance season",
+          selected["effective"]["revision"]==3 and selected["checkpoints"][0]["disposition"]=="excused")
     check("discovery and eligibility do not mutate locked evidence",snapshot(runtime=True)==original)
 
     check("season default off",rpc(ADMIN,"public.get_clearance_season_v1()")=={"season":None,"revision":"0"})
@@ -357,7 +372,14 @@ def runtime():
     ac1=correction(event,"A2-CI-ABSENT",c1,"excused",key,4,5,0,11)
     a=rpc(HEAD,ac1)
     ac2=correction(event,"A2-CI-ABSENT",c2,"reviewer-credited",key,4,5,1,12)
+    zero=assert_clearance_projection(event,"A2-CI-ABSENT",ABSENT)
+    check("W-F04 zero-rate missed slot still selectable",
+          zero["checkpoints"][1]["checkpoint_id"]==c2 and zero["checkpoints"][1]["required"]
+          and not zero["checkpoints"][1]["accepted_evidence"] and zero["checkpoints"][1]["rate_centavos"]==0
+          and zero["checkpoints"][1]["disposition"]=="missed" and zero["effective"]["revision"]==1)
     z=rpc(HEAD,ac2)
+    assert_clearance_projection(event,"A2-CI-ABSENT",ABSENT)
+    assert_clearance_projection(event,"A2-CI-PARTIAL",REGULAR)
     check("zero-rate required slot still advances revision",z["rate_centavos"]==0 and z["before_assessed_centavos"]==0
           and z["after_assessed_centavos"]==0 and z["after_revision"]==2)
     denied(HEAD,correction(event,"A2-CI-ABSENT",c1,"reviewer-credited",key,4,5,2,13),UNAVAILABLE)
@@ -383,12 +405,30 @@ def runtime():
     check("Head revocation committed",res["status"]=="updated")
     denied(HEAD,reg,UNAVAILABLE)
     denied(HEAD,schedule_read(),UNAVAILABLE)
+    selected_expr=clearance_read(event,"A2-CI-PARTIAL")
+    denied(HEAD,selected_expr,UNAVAILABLE)
     res=rpc(ADMIN,f"public.update_org_member('{ORG}','{HEAD}','leader',true,2)")
     check("Head tenure changed",res["status"]=="updated" and res["membership"]["revision"]=="3")
     denied(HEAD,reg,"Stale clearance authority")
+    assert_clearance_projection(event,"A2-CI-PARTIAL",REGULAR)
     sql(f"update auth.users set email_confirmed_at=null where id='{HEAD}';")
+    denied(HEAD,selected_expr,UNAVAILABLE)
     denied(HEAD,correction(second,"A2-CI-ABSENT",d1,"excused",key,4,5,0,14,head=3),UNAVAILABLE)
     sql(f"update auth.users set email_confirmed_at=now() where id='{HEAD}';")
+    duplicate=a2.uid(1,99)
+    sql(f"insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at) "
+        f"values('{duplicate}','00000000-0000-0000-0000-000000000000','authenticated','authenticated',"
+        "'A2-CI-HEAD@hnu.edu.ph',null,now(),now());")
+    try:
+        denied(HEAD,selected_expr,UNAVAILABLE)
+    finally:
+        sql(f"delete from auth.users where id='{duplicate}';")
+    sql(f"update public.profiles set student_id=null where user_id='{HEAD}';")
+    try:
+        denied(HEAD,selected_expr,UNAVAILABLE)
+    finally:
+        sql(f"update public.profiles set student_id='A2-CI-HEAD' where user_id='{HEAD}';")
+    assert_clearance_projection(event,"A2-CI-PARTIAL",REGULAR)
     rpc(HEAD,correction(second,"A2-CI-ABSENT",d1,"excused",key,4,5,0,14,head=3))
     all_exc=correction(second,"A2-CI-ABSENT",d2,"excused",key,4,5,1,15,head=3)
     close=season("close",4,5)
@@ -403,6 +443,7 @@ def runtime():
     denied(HEAD,correction(second,"A2-CI-PARTIAL",d2,"excused",key,5,5,3,16,head=3),PERIOD)
     b1.same_receipt(result,rpc(HEAD,all_exc))
     denied(HEAD,schedule(key,5,5,7,start,stamp("5 days"),head=3),PERIOD)
+    assert_clearance_projection(event,"A2-CI-PARTIAL",REGULAR)
     check("season close leaves locks permanent",rpc(REGULAR,lock_read(event))["status"]=="LOCKED"
           and rpc(REGULAR,lock_read(second))["status"]=="LOCKED")
 

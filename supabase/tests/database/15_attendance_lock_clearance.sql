@@ -21,14 +21,14 @@ select ok(not exists(
   cross join pg_proc p join pg_namespace n on n.oid=p.pronamespace
   where n.nspname='public' and p.proname in ('lock_event_attendance_v1','get_event_administrative_lock_v1',
     'get_clearance_season_v1','set_clearance_season_v1','get_clearance_schedule_v1','set_clearance_schedule_v1',
-    'correct_locked_attendance_v1','get_clearance_corrections_v1')
+    'correct_locked_attendance_v1','get_clearance_corrections_v1','get_locked_attendance_effective_v1')
     and has_function_privilege(role_name,p.oid,'EXECUTE')
 ),'No anonymous or service role A4.3 RPC execution');
 select is((select count(*) from pg_proc p join pg_namespace n on n.oid=p.pronamespace
   where n.nspname='public' and p.proname in ('lock_event_attendance_v1','get_event_administrative_lock_v1',
     'get_clearance_season_v1','set_clearance_season_v1','get_clearance_schedule_v1','set_clearance_schedule_v1',
-    'correct_locked_attendance_v1','get_clearance_corrections_v1')
-    and has_function_privilege('authenticated',p.oid,'EXECUTE')),8::bigint,'Explicit authenticated-only RPC grants');
+    'correct_locked_attendance_v1','get_clearance_corrections_v1','get_locked_attendance_effective_v1')
+    and has_function_privilege('authenticated',p.oid,'EXECUTE')),9::bigint,'Explicit authenticated-only RPC grants');
 select ok(not exists(select 1 from offline_b1_private.a43_locks)
   and not exists(select 1 from offline_b1_private.a43_seasons)
   and not exists(select 1 from offline_b1_private.a43_schedules)
@@ -39,6 +39,12 @@ select throws_ok($t$select public.get_clearance_season_v1()$t$,'42501','Clearanc
 select throws_ok($t$select public.get_clearance_schedule_v1('a4300000-0000-4000-8000-000000000002')$t$,'42501','Clearance unavailable','Unknown Head');
 select throws_ok($t$select public.get_event_administrative_lock_v1('a4300000-0000-4000-8000-000000000002')$t$,'42501','Clearance unavailable','Unknown event');
 select throws_ok($t$select public.get_clearance_corrections_v1('a4300000-0000-4000-8000-000000000002','A43-SYNTHETIC')$t$,'42501','Clearance unavailable','Unknown correction history');
+select throws_ok($t$select public.get_locked_attendance_effective_v1('a4300000-0000-4000-8000-000000000002','a4300000-0000-4000-8000-000000000003','A43-SYNTHETIC')$t$,'42501','Clearance unavailable','Unknown Head and scope');
+select throws_ok($t$select public.get_locked_attendance_effective_v1(null,'a4300000-0000-4000-8000-000000000003','A43-SYNTHETIC')$t$,'22023','Invalid clearance request','Null organization');
+select throws_ok($t$select public.get_locked_attendance_effective_v1('a4300000-0000-4000-8000-000000000002',null,'A43-SYNTHETIC')$t$,'22023','Invalid clearance request','Null event');
+select throws_ok($t$select public.get_locked_attendance_effective_v1('a4300000-0000-4000-8000-000000000002','a4300000-0000-4000-8000-000000000003',null)$t$,'22023','Invalid clearance request','Null student');
+select throws_ok($t$select public.get_locked_attendance_effective_v1('a4300000-0000-4000-8000-000000000002','a4300000-0000-4000-8000-000000000003',' A43-SYNTHETIC')$t$,'22023','Invalid clearance request','Noncanonical student');
+select throws_ok($t$select public.get_locked_attendance_effective_v1('a4300000-0000-4000-8000-000000000002','a4300000-0000-4000-8000-000000000003',repeat('A',65))$t$,'22023','Invalid clearance request','Overlong student');
 reset role;
 select * from finish();
 rollback;
