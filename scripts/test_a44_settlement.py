@@ -50,6 +50,28 @@ def grant_read(target=DELEGATE):
 def read(event,student=None,limit=50,before=None):
     return f"public.get_attendance_settlement_v1('{event}',{q(student) if student is not None else 'null'},{limit},{before if before is not None else 'null'})"
 
+def events(org=ORG,limit=100,offset=0):
+    return f"public.list_settlement_events_v1('{org}',{limit},{offset})"
+
+def participants(event,org=ORG,limit=100,offset=0):
+    return f"public.list_settlement_participants_v1('{org}','{event}',{limit},{offset})"
+
+def discovery_denied(actor,event,org=ORG):
+    denied(actor,events(org),UNAVAILABLE)
+    denied(actor,participants(event,org),UNAVAILABLE)
+
+def assert_discovery(actor,event,token,expected,org=ORG):
+    page=rpc(actor,participants(event,org))
+    check("R1 exact participant envelope, ID-only filtered ordering",
+          page==dict(organization_id=org,event_id=event,authority_token=token,
+                     items=[dict(student_id=s) for s in sorted(expected)]))
+    for i,item in enumerate(page["items"]):
+        check("R1 filtered participant pagination",
+              rpc(actor,participants(event,org,1,i))==dict(page,items=[item]))
+    check("R1 authorized empty participant page",
+          rpc(actor,participants(event,org,1,len(expected)))==dict(page,items=[]))
+    return page
+
 def write(event,student,key,srev,orev,erev,rev,n,token="head:1",amount=5000,reference=None,reversal=None,reason=None):
     action="record" if reversal is None else "reverse"
     if reversal is not None:
@@ -124,6 +146,18 @@ def upgrade(mode):
         for actor,expr,receipt in before["reads"]:
             check("prior read wire exact",rows(actor,expr)==receipt)
         check("zero due no recorded payment",rpc(REGULAR,read(before["event"]))["status"]=="NO_PAYMENT_REQUIRED")
+        event=before["event"]
+        check("R1 populated upgrade exposes locked event only to authorized Head",
+              [x["event_id"] for x in rpc(HEAD,events())["items"]]==[event])
+        check("R1 populated upgrade contains exact selected student ID",
+              {"student_id":PARTIAL} in rpc(HEAD,participants(event))["items"])
+        discovery_denied(DELEGATE,event)
+        for wrong in (b1.E(103),a2.entry.b2.E(2)):
+            org=sql(f"select organization_id from public.events where id='{wrong}';")
+            check("R1 existing wrong-version fixture",bool(org)
+                  and sql(f"select not {P}is_a2('{wrong}');")=="t")
+            denied(HEAD,participants(wrong,org),UNAVAILABLE)
+            denied(HEAD,participants(wrong),UNAVAILABLE)
         check("all prior rows unchanged after replay",snapshot()==before["snapshot"])
         path.unlink()
 
@@ -158,6 +192,8 @@ def runtime():
     rpc(HEAD,a42.grant(True,0,1))
     own_sub=rpc(HEAD,a42.submit(event,c2,2))
     rpc(DELEGATE,a42.decide(event,own_sub["dispute_id"],2,"delegate:1:1","REJECTED"))
+    check("R1 authorized organization with no locked event",
+          rpc(HEAD,events())==dict(organization_id=ORG,authority_token="head:1",items=[]))
     for e in (event,second):
         a43.age(e)
         rpc(HEAD,a43.lock(e,1 if e==event else 2))
@@ -185,9 +221,38 @@ def runtime():
     try:
         a43.assert_clearance_projection(event,PARTIAL,REGULAR)
         denied(HEAD,a43.clearance_read(foreign,PARTIAL,other),a43.UNAVAILABLE)
+        check("R1 dual role uses independent owning Head authority",
+              rpc(HEAD,events())["authority_token"]=="head:1")
+        discovery_denied(HEAD,foreign,other)
     finally:
         sql(f"delete from public.platform_admins where user_id='{HEAD}';")
     check("W-F04 reads and denials preserve prior rows and settlement defaults",
+          snapshot()==before_read and history_rows()==[]
+          and sql(f"select not exists(select 1 from {P}a44_settlement_grants);")=="t")
+    event_page=rpc(HEAD,events())
+    expected_events=json.loads(sql(f"select jsonb_agg(jsonb_build_object('organization_id',organization_id,"
+        f"'event_id',id,'title',title,'starts_at',starts_at) order by starts_at desc,id desc) "
+        f"from public.events where id in ('{event}','{second}');"))
+    check("R1 exact Head event envelope, locked published scope, ordering",
+          event_page==dict(organization_id=ORG,authority_token="head:1",items=expected_events))
+    for i,item in enumerate(expected_events):
+        check("R1 deterministic event page",rpc(HEAD,events(limit=1,offset=i))==dict(event_page,items=[item]))
+    check("R1 empty event page retains token",rpc(HEAD,events(limit=1,offset=2))==dict(event_page,items=[]))
+    for actor in (ADMIN,NONSTUDENT,DELEGATE,STAFF,REGULAR,EMPTY):
+        discovery_denied(actor,event)
+    for expr in (participants(foreign),participants(foreign,other),participants(event,other),
+                 participants(old),participants(third),participants(a2.uid(3,99))):
+        denied(HEAD,expr,UNAVAILABLE)
+    denied(HEAD,events(other),UNAVAILABLE)
+    check("R1 foreign owning Head scoped to foreign locked event",
+          [x["event_id"] for x in rpc(STAFF,events(other))["items"]]==[foreign])
+    denied(STAFF,participants(event,other),UNAVAILABLE)
+    target_ids=json.loads(sql(f"select jsonb_agg(student_id order by student_id collate \"C\") "
+        f"from {P}a4_original_results where event_id='{event}';"))
+    check("R1 frozen fixture includes both own and unregistered targets",
+          "A2-CI-HEAD" in target_ids and UNREGISTERED in target_ids)
+    assert_discovery(HEAD,event,"head:1",[s for s in target_ids if s!="A2-CI-HEAD"])
+    check("R1 discovery leaves original, grant and settlement histories unchanged",
           snapshot()==before_read and history_rows()==[]
           and sql(f"select not exists(select 1 from {P}a44_settlement_grants);")=="t")
     key,start,end,_=open_period()
@@ -217,6 +282,32 @@ def runtime():
     denied(HEAD,grant(False,0,1),CONFLICT)
     check("explicit separate grant active",rpc(HEAD,grant_read())["active"])
     denied(DELEGATE,selected,a43.UNAVAILABLE)
+    check("R1 own delegate participant exists in frozen fixture","A42-CI-DELEGATE" in target_ids)
+    assert_discovery(DELEGATE,event,"delegate:1:1",[s for s in target_ids if s!="A42-CI-DELEGATE"])
+    # Use existing linked EMPTY actor, added after freeze; no capture/review grant.
+    sql(f"insert into public.organization_memberships(organization_id,user_id,role,granted_by) "
+        f"values('{ORG}','{EMPTY}','staff','{ADMIN}');")
+    rpc(HEAD,grant(True,0,80,target=EMPTY))
+    check("R1 settlement-only Staff has neither capture nor review authority",
+          sql(f"select not exists(select 1 from public.event_staff where staff_user_id='{EMPTY}') "
+              f"and {P}a42_authority('{ORG}','{EMPTY}') is null;")=="t")
+    check("R1 settlement-only Staff discovers eligible events and live token",
+          rpc(EMPTY,events())==dict(event_page,authority_token="delegate:1:1"))
+    assert_discovery(EMPTY,event,"delegate:1:1",target_ids)
+    check("R1 selected unregistered target exact read remains authoritative",
+          rpc(EMPTY,read(event,UNREGISTERED))["authority_token"]=="delegate:1:1")
+    denied(EMPTY,selected,a43.UNAVAILABLE)
+    denied(EMPTY,events(other),UNAVAILABLE)
+    before_selection=snapshot()
+    grants_before=sql(f"select jsonb_agg(to_jsonb(g) order by organization_id,user_id,revision) from {P}a44_settlement_grants g;")
+    rpc(EMPTY,events()); rpc(EMPTY,participants(event))
+    check("R1 selection no writes",snapshot()==before_selection and history_rows()==[]
+          and grants_before==sql(f"select jsonb_agg(to_jsonb(g) order by organization_id,user_id,revision) from {P}a44_settlement_grants g;"))
+    sql(f"update public.organizations set active=false where id='{ORG}';")
+    try:
+        discovery_denied(HEAD,event); discovery_denied(EMPTY,event)
+    finally:
+        sql(f"update public.organizations set active=true where id='{ORG}';")
     # Privileged disposable relink fixture tests original submitting actor
     # recusal independently of current linked student ID; restore in finally.
     sql(f"begin; update public.students set institutional_email=null where student_id='A2-CI-HEAD';"
@@ -228,6 +319,8 @@ def runtime():
         denied(HEAD,a43.clearance_read(event,"A2-CI-HEAD"),a43.UNAVAILABLE)
         denied(HEAD,a43.clearance_read(event,UNREGISTERED),a43.UNAVAILABLE)
         a43.assert_clearance_projection(event,PARTIAL,REGULAR)
+        assert_discovery(HEAD,event,"head:1",
+                         [s for s in target_ids if s not in ("A2-CI-HEAD",UNREGISTERED)])
     finally:
         sql(f"begin; update public.students set institutional_email=null where student_id='{UNREGISTERED}';"
             f"update public.students set institutional_email='a2-ci-head@hnu.edu.ph' where student_id='A2-CI-HEAD';"
@@ -317,20 +410,43 @@ def runtime():
     rpc(HEAD,revoke)
     denied(DELEGATE,u,UNAVAILABLE)
     denied(DELEGATE,read(second,UNREGISTERED),UNAVAILABLE)
+    discovery_denied(DELEGATE,event)
     rpc(HEAD,grant(True,2,3))
+    check("R1 regrant exposes fresh token",rpc(DELEGATE,events())["authority_token"]=="delegate:1:3")
     un=write(event,UNREGISTERED,key,1,1,0,0,11,token="delegate:1:3")
     a43.blocked("a44-revoke-first-collect",HEAD,grant(False,3,4),DELEGATE,un)
     denied(DELEGATE,un,UNAVAILABLE)
     rpc(HEAD,grant(True,4,5))
     check("membership deactivation",rpc(ADMIN,f"public.update_org_member('{ORG}','{DELEGATE}','staff',false,1)")["status"]=="updated")
     denied(DELEGATE,un,UNAVAILABLE)
+    discovery_denied(DELEGATE,event)
     check("membership rejoin",rpc(ADMIN,f"public.update_org_member('{ORG}','{DELEGATE}','staff',true,2)")["status"]=="updated")
     check("old grant not revived",not rpc(HEAD,grant_read())["active"])
+    discovery_denied(DELEGATE,event)
     denied(DELEGATE,un,UNAVAILABLE)
     rpc(HEAD,grant(False,5,6,member=3))
     rpc(HEAD,grant(True,6,7,member=3))
     denied(DELEGATE,u,AUTH)
+    # A live different linked identity cannot inherit the original designation.
+    sql(f"begin; update public.students set institutional_email=null where student_id='A42-CI-DELEGATE';"
+        f"update public.students set institutional_email='a42-ci-delegate@hnu.edu.ph' where student_id='{UNREGISTERED}';"
+        f"update public.profiles set student_id='{UNREGISTERED}' where user_id='{DELEGATE}'; commit;")
+    try:
+        discovery_denied(DELEGATE,event)
+    finally:
+        sql(f"begin; update public.students set institutional_email=null where student_id='{UNREGISTERED}';"
+            f"update public.students set institutional_email='a42-ci-delegate@hnu.edu.ph' where student_id='A42-CI-DELEGATE';"
+            f"update public.profiles set student_id='A42-CI-DELEGATE' where user_id='{DELEGATE}'; commit;")
+    duplicate=a2.uid(1,99)
+    sql(f"insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at) "
+        f"values('{duplicate}','00000000-0000-0000-0000-000000000000','authenticated','authenticated',"
+        "'A42-CI-DELEGATE@hnu.edu.ph',null,now(),now());")
+    try:
+        discovery_denied(DELEGATE,event)
+    finally:
+        sql(f"delete from auth.users where id='{duplicate}';")
     sql(f"update auth.users set email_confirmed_at=null where id='{DELEGATE}';")
+    discovery_denied(DELEGATE,event)
     denied(DELEGATE,un,UNAVAILABLE)
     # Stale target may be revoked without requiring an active identity.
     rpc(HEAD,grant(False,7,8,member=3))
@@ -361,6 +477,8 @@ def runtime():
     b1.same_receipt(newest,rpc(HEAD,latest))
     b1.same_receipt(rev,rpc(HEAD,reverse))
     check("read-only after closure",not rpc(REGULAR,read(second))["clearance_active"])
+    check("R1 historical selection outside active season",rpc(HEAD,events())==event_page)
+    assert_discovery(EMPTY,event,"delegate:1:1",target_ids)
 
     # New season never inherits schedules; fresh time is checked after waiting.
     ns=rpc(ADMIN,a43.season("open",2,3,start,end))
