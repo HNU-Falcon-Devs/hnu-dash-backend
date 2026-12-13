@@ -160,6 +160,13 @@ def upgrade(mode):
         check("populated rejected dispute remains visible",len(disputes)==1 and disputes[0]["status"]=="REJECTED")
         a42.assert_escalation(DELEGATE,event,disputes[0]["dispute_id"],2,False)
         a42.denied(ADMIN,a42.escalation_read(event,disputes[0]["dispute_id"]),a42.UNAVAILABLE)
+        a43.assert_clearance_projection(event,PARTIAL,REGULAR)
+        # Existing populated legacy/B2 fixtures cannot enter the obligation-2 read.
+        for wrong in (b1.E(103),a2.entry.b2.E(2)):
+            org=sql(f"select organization_id from public.events where id='{wrong}';")
+            check("W-F04 existing wrong-version fixture",bool(org)
+                  and sql(f"select not {P}is_a2('{wrong}');")=="t")
+            denied(HEAD,a43.clearance_read(wrong,PARTIAL,org),a43.UNAVAILABLE)
         check("new reads preserve populated prior histories",snapshot()==before["snapshot"])
         result=rpc(HEAD,report(before["event"]))
         verify(result); compare_source(result); audit_matches(result)
