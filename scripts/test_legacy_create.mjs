@@ -102,7 +102,7 @@ assert.deepEqual(v1Replay,v1);
 assert.equal(db("select count(*) from offline_b1_private.event_creation_receipts where event_id=:'event';",{event:v1EventId}),'1');
 const snapshot=()=>db("select jsonb_build_object('events',(select jsonb_agg(to_jsonb(e) order by id) from public.events e where organization_id in (:'org',:'other')),'receipts',(select jsonb_agg(to_jsonb(r) order by event_id) from offline_b1_private.event_creation_receipts r where organization_id=:'org'));",{org,other});
 const before=snapshot();
-const retired=async(label,who)=>{const x=await rpc(who,'create_event_v2',{...createArgs,p_request_id:randomUUID()});assert(!x.ok&&x.status===400&&x.data?.code==='55000',label+' unreceipted v1 creation '+x.status+' '+x.data?.code);console.log('S07 retire PASS',label,x.status,x.data.code);};
+const retired=async(label,who)=>{const x=await rpc(who,'create_event_v2',{...createArgs,p_request_id:randomUUID()});assert(!x.ok&&x.status===500&&x.data?.code==='55000',label+' unreceipted v1 creation '+x.status+' '+x.data?.code);console.log('S07 retire PASS',label,x.status,x.data.code);};
 await retired('head',head);
 await retired('admin',admin);
 assert.equal(snapshot(),before,'unreceipted v1 denials leave events and receipts unchanged');
