@@ -34,7 +34,7 @@ Both assignment counts refer to currently effective verified Staff; prepared cou
 
 | RPC and named args | Response and rule |
 | --- | --- |
-| `create_event_v2(p_organization_id uuid,p_request_id uuid,p_title text,p_starts_at timestamptz,p_ends_at timestamptz,p_target_year_levels smallint[])` | Existing receipt replay only: policy_version,event_id,organization_id,request_id,created_by,created_at,state='DRAFT',replayed=true. If no receipt exists, reject with `55000`; no new event/receipt is written. |
+| `create_event_v2(p_organization_id uuid,p_request_id uuid,p_title text,p_starts_at timestamptz,p_ends_at timestamptz,p_target_year_levels smallint[])` | Existing receipt replay only: policy_version,event_id,organization_id,request_id,created_by,created_at,state='DRAFT',replayed=true. If no receipt exists and the existing identity/manager/organization/Entry-gate checks pass, reject with `55000`; otherwise preserve their existing denial. No new event/receipt is written. |
 | `update_draft_event_v2(p_event_id uuid,p_title text,p_starts_at timestamptz,p_ends_at timestamptz,p_target_year_levels smallint[])` | policy_version,event_id,state='DRAFT'. Unfrozen DRAFT only; new schedule must contain all checkpoints. |
 | `save_event_checkpoint_v2(p_event_id uuid,p_checkpoint_id uuid,p_mode text,p_label text,p_direction text,p_opens_at timestamptz,p_closes_at timestamptz,p_sort_order integer)` | policy_version,event_id,checkpoint_id,label,direction,opens_at,closes_at,sort_order. Explicit create/update, client-stable UUID, no upsert or reparenting. Unfrozen DRAFT only. |
 | `delete_event_checkpoint_v2(p_event_id uuid,p_checkpoint_id uuid)` | policy_version,event_id,checkpoint_id,deleted=true. Exact scoped unfrozen DRAFT checkpoint only. Not event cancellation. |
