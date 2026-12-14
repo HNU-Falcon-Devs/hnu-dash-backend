@@ -4,7 +4,7 @@ Authority: [S00 executable scope](https://github.com/HNU-Falcon-Devs/hnu-dash-ba
 
 ## A2-only creation cutover
 
-`create_event_obligations_v2` is the sole supported path for new Policy-2 events. The historical `create_event_v2` RPC remains available only to replay an existing durable obligation-version-1 creation receipt after current identity and manager checks; replay remains valid after Entry allowlist removal. If no receipt exists, `create_event_v2` returns SQLSTATE `55000` after its existing verified-identity, manager, active-organization and Entry-gate checks and writes neither an event nor a receipt. A pending client-side v1 intent without a committed receipt is not grandfathered; abandon it and create a new A2 event. This does not alter Policy-1 legacy creation or historical v1 event reads and lifecycle operations.
+`create_event_obligations_v2` is the sole supported path for new Policy-2 events. The historical `create_event_v2` RPC remains available only to replay an existing durable obligation-version-1 creation receipt after current identity and manager checks; replay remains valid after Entry allowlist removal. If no receipt exists and the existing verified-identity, manager, active-organization and Entry-gate checks pass, `create_event_v2` returns SQLSTATE `55000` and writes neither an event nor a receipt; if one of those checks denies the request, its existing denial is preserved. A pending client-side v1 intent without a committed receipt is not grandfathered; abandon it and create a new A2 event. This does not alter Policy-1 legacy creation or historical v1 event reads and lifecycle operations.
 
 ## Data and authority
 
