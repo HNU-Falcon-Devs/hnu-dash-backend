@@ -67,7 +67,7 @@ select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-00
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Bad years','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,5]::smallint[])$test$,'22023');
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Null years','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,null]::smallint[])$test$,'22023');
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Infinite event','2090-01-01T09:00:00Z','infinity',array[5]::smallint[])$test$,'22023');
-select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000003','Unreceipted v1 request','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])$test$,'55000','unreceipted v1 creation retired');
+select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000003','Unreceipted v1 request','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])$test$,'55000',null,'unreceipted v1 creation retired');
 reset role;
 select is(
   (select (select count(*)::text from public.events where organization_id='e1710000-0000-4000-8000-000000000001')||':'||
