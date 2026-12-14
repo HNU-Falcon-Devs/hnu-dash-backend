@@ -154,6 +154,27 @@ def create(i, title=None):
             f"'{START}','{END}',array[6]::smallint[])")
 
 
+def seed_v1(i):
+    """Seed a synthetic historical v1 event/receipt; the public create path is retired."""
+    event = ident(3, i)
+    title = f"Entry race {i}"
+    sql(f"""
+with e as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,
+    policy_version,state,created_at)
+  values ('{event}','{ORG}','{HEAD}','{title}','{START}','{END}',array[6]::smallint[],2,'DRAFT',clock_timestamp())
+  returning id,created_at
+)
+insert into offline_b1_private.event_creation_receipts
+  (event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select id,'{HEAD}','{ORG}','{REQ(i)}',
+  jsonb_build_object('title','{title}','starts_at','{START}'::timestamptz,'ends_at','{END}'::timestamptz,
+    'target_year_levels',array[6]::smallint[]),created_at
+from e;
+""")
+    return event
+
+
 def checkpoint(event, i):
     return (f"public.save_event_checkpoint_v2('{event}','{CP(i)}','create','Checkpoint {i}',"
             f"'IN','{OPENS}','{CLOSES}',{i})")
@@ -180,7 +201,7 @@ def revoke(assignment):
 
 
 def draft(i, frozen=True, assigned=False, prepared=False):
-    event = rpc(HEAD, create(i))["event_id"]
+    event = seed_v1(i)
     rpc(HEAD, checkpoint(event, i))
     if frozen:
         rpc(HEAD, freeze(event))
@@ -192,14 +213,25 @@ def draft(i, frozen=True, assigned=False, prepared=False):
 
 def races():
     actors()
-    first, second = race("entry-create-replay", HEAD, create(1), HEAD, create(1))
-    b1.same_receipt(first, second)
+    seed_v1(1)
+    seed_v1(2)
+    first, second = race("entry-create-receipt-replay", HEAD, create(1), HEAD, create(1))
+    assert first == second and first["replayed"] and second["replayed"], (first, second)
     race("entry-create-conflict", HEAD, create(2), HEAD, create(2, "Conflicting payload"),
          "Creation request identifier conflicts")
     assert sql(f"select count(*) from public.events where organization_id='{ORG}';") == "2"
     assert sql(f"select count(*) from offline_b1_private.event_creation_receipts where organization_id='{ORG}';") == "2"
 
-    event = rpc(HEAD, create(3))["event_id"]
+    retired = b1.session("entry-create-retired", HEAD, create(99))
+    b1.result(retired, "55000")
+    assert sql(f"select count(*) from public.events where organization_id='{ORG}';") == "2"
+    assert sql(f"select count(*) from offline_b1_private.event_creation_receipts where organization_id='{ORG}';") == "2"
+
+    sql(f"delete from offline_b1_private.entry_enabled_organizations where organization_id='{ORG}';")
+    replay_after_disable = rpc(HEAD, create(1))
+    assert replay_after_disable == first and replay_after_disable["replayed"]
+
+    event = seed_v1(3)
     _, frozen = race("entry-checkpoint-freeze", HEAD, checkpoint(event, 3), HEAD, freeze(event))
     assert frozen["roster_count"] > 0
     event, _ = draft(4, frozen=False)
@@ -250,7 +282,7 @@ def races():
                       "Entry not permitted")
     assert changed["status"] == "updated"
     assert rpc(ADMIN, f"public.get_managed_event_v2('{event}')")["roster_frozen_at"] is None
-    print("Entry creation, checkpoint/freeze, preparation/open, assignment revocation and live role races PASS", flush=True)
+    print("Entry receipt replay, retired v1 creation, checkpoint/freeze, preparation/open, assignment revocation and live role races PASS", flush=True)
 
 
 if __name__ == "__main__":
