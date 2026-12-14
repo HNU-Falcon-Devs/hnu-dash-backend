@@ -1,6 +1,6 @@
 -- Entry-B focused tests. Disposable pgTAP transaction, synthetic rows only.
 begin;
-select plan(157);
+select plan(159);
 set local timezone='UTC';
 insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at) values
 ('e1700000-0000-4000-8000-000000000001','00000000-0000-0000-0000-000000000000','authenticated','authenticated','entry-synthetic-1@hnu.edu.ph',now(),now(),now()),
@@ -67,9 +67,27 @@ select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-00
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Bad years','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,5]::smallint[])$test$,'22023');
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Null years','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,null]::smallint[])$test$,'22023');
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Infinite event','2090-01-01T09:00:00Z','infinity',array[5]::smallint[])$test$,'22023');
+select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000003','Unreceipted v1 request','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])$test$,'55000',null,'unreceipted v1 creation retired');
+reset role;
+select is(
+  (select (select count(*)::text from public.events where organization_id='e1710000-0000-4000-8000-000000000001')||':'||
+          (select count(*)::text from offline_b1_private.event_creation_receipts where organization_id='e1710000-0000-4000-8000-000000000001')),
+  '2:0','retired v1 request creates neither event nor receipt');
+with e as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,policy_version,state,created_at)
+  values ('e1720000-0000-4000-8000-000000000003','e1710000-0000-4000-8000-000000000001','e1700000-0000-4000-8000-000000000002','Entry synthetic original','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[4,5]::smallint[],2,'DRAFT',clock_timestamp())
+  returning id,created_at
+)
+insert into offline_b1_private.event_creation_receipts(event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select id,'e1700000-0000-4000-8000-000000000002','e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001',
+  jsonb_build_object('title','Entry synthetic original','starts_at','2090-01-01T09:00:00Z'::timestamptz,'ends_at','2090-01-01T14:00:00Z'::timestamptz,'target_year_levels',array[4,5]::smallint[]),created_at
+from e;
+delete from offline_b1_private.entry_enabled_organizations where organization_id='e1710000-0000-4000-8000-000000000001';
+set local role authenticated;
+select set_config('request.jwt.claim.sub','e1700000-0000-4000-8000-000000000002',true);
 select set_config('entry.receipt',(public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001','  Entry synthetic original  ','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,4]::smallint[]))::text,true);
 select is(((select array_agg(k order by k) from jsonb_object_keys(current_setting('entry.receipt')::jsonb) k))::text,(array['created_at','created_by','event_id','organization_id','policy_version','replayed','request_id','state']::text[])::text,'creation receipt exact keys');
-select is((current_setting('entry.receipt')::jsonb->>'replayed')::text,('false')::text,'first creation original');
+select is((current_setting('entry.receipt')::jsonb->>'replayed')::text,('true')::text,'receipt-backed recovery replay');
 select is((current_setting('entry.receipt')::jsonb->>'created_by')::text,('e1700000-0000-4000-8000-000000000002')::text,'server actor');
 select is((public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001','Entry synthetic original','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[4,5]::smallint[]) - 'replayed')::text,(current_setting('entry.receipt')::jsonb - 'replayed')::text,'normalized replay preserves receipt');
 select is((public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001','Entry synthetic original','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,4]::smallint[])->>'replayed')::text,('true')::text,'exact retry replayed');
@@ -138,6 +156,16 @@ select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-00
 set local role authenticated;
 select set_config('request.jwt.claim.sub','e1700000-0000-4000-8000-000000000007',true);
 select throws_ok($test$select public.list_assigned_events_v2()$test$,'42501');
+reset role;
+with e as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,policy_version,state,created_at)
+  values ('e1720000-0000-4000-8000-000000000004','e1710000-0000-4000-8000-000000000001','e1700000-0000-4000-8000-000000000001','Separate actor request','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[4,5]::smallint[],2,'DRAFT',clock_timestamp())
+  returning id,created_at
+)
+insert into offline_b1_private.event_creation_receipts(event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select id,'e1700000-0000-4000-8000-000000000001','e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001',
+  jsonb_build_object('title','Separate actor request','starts_at','2090-01-01T09:00:00Z'::timestamptz,'ends_at','2090-01-01T14:00:00Z'::timestamptz,'target_year_levels',array[4,5]::smallint[]),created_at
+from e;
 set local role authenticated;
 select set_config('request.jwt.claim.sub','e1700000-0000-4000-8000-000000000001',true);
 select is((public.get_managed_event_v2((current_setting('entry.receipt')::jsonb->>'event_id')::uuid)->>'role')::text,('admin')::text,'platform admin scoped detail');
@@ -177,7 +205,35 @@ select is((current_setting('entry.opened')::jsonb->>'prepared_assignment_count')
 select is((current_setting('entry.opened')::jsonb->>'active_assignment_count')::text,('1')::text,'effective active Staff counted');
 select throws_ok($test$select public.open_event_v2((current_setting('entry.receipt')::jsonb->>'event_id')::uuid,true)$test$,'55000');
 select is((public.get_managed_event_v2((current_setting('entry.receipt')::jsonb->>'event_id')::uuid)->>'opened_at')::text,(current_setting('entry.opened')::jsonb->>'opened_at')::text,'original opening retained');
-select set_config('entry.warning',(public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000003','Warning event','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])->>'event_id')::text,true);
+reset role;
+with fixtures(event_id,request_id,title,target_year_levels) as (
+  values
+    ('e1720000-0000-4000-8000-000000000005'::uuid,'e1740000-0000-4000-8000-000000000003'::uuid,'Warning event'::text,array[5]::smallint[]),
+    ('e1720000-0000-4000-8000-000000000006'::uuid,'e1740000-0000-4000-8000-000000000004'::uuid,'Empty roster'::text,array[6]::smallint[])
+  union all
+  select ('e1750000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid,
+    ('e1760000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid,
+    'Page synthetic '||i,array[5]::smallint[]
+  from generate_series(1,201) i
+), inserted as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,
+    policy_version,state,created_at)
+  select event_id,'e1710000-0000-4000-8000-000000000001','e1700000-0000-4000-8000-000000000002',
+    title,'2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',target_year_levels,2,'DRAFT',clock_timestamp()
+  from fixtures
+  returning id,title,starts_at,ends_at,target_year_levels,created_at
+)
+insert into offline_b1_private.event_creation_receipts
+  (event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select i.id,'e1700000-0000-4000-8000-000000000002','e1710000-0000-4000-8000-000000000001',
+  f.request_id,jsonb_build_object('title',i.title,'starts_at',i.starts_at,'ends_at',i.ends_at,
+    'target_year_levels',i.target_year_levels),i.created_at
+from inserted i join fixtures f on f.event_id=i.id;
+set local role authenticated;
+select set_config('request.jwt.claim.sub','e1700000-0000-4000-8000-000000000002',true);
+select set_config('entry.warning','e1720000-0000-4000-8000-000000000005',true);
+select set_config('entry.empty','e1720000-0000-4000-8000-000000000006',true);
+-- Historical warning fixture was seeded with the other v1 event receipts above.
 select set_config('entry.warning_cp',(public.save_event_checkpoint_v2(current_setting('entry.warning')::uuid,'e1730000-0000-4000-8000-000000000003','create','Checkpoint A','IN','2090-01-01T10:00:00Z','2090-01-01T11:00:00Z',1))::text,true);
 select set_config('entry.warning_freeze',(public.freeze_event_roster_v2(current_setting('entry.warning')::uuid))::text,true);
 select throws_ok($test$select public.open_event_v2(current_setting('entry.warning')::uuid,null)$test$,'22023');
@@ -185,7 +241,7 @@ select throws_ok($test$select public.open_event_v2(current_setting('entry.warnin
 select set_config('entry.warning_open',(public.open_event_v2(current_setting('entry.warning')::uuid,true))::text,true);
 select is((current_setting('entry.warning_open')::jsonb->>'prepared_assignment_count')::text,('0')::text,'explicit warning allows zero prepared');
 select is((current_setting('entry.warning_open')::jsonb->>'active_assignment_count')::text,('0')::text,'explicit warning allows zero assignments');
-select set_config('entry.empty',(public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000004','Empty roster','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[6]::smallint[])->>'event_id')::text,true);
+-- Historical empty-roster fixture was seeded with the other v1 event receipts above.
 select set_config('entry.empty_cp',(public.save_event_checkpoint_v2(current_setting('entry.empty')::uuid,'e1730000-0000-4000-8000-000000000004','create','Checkpoint A','IN','2090-01-01T10:00:00Z','2090-01-01T11:00:00Z',1))::text,true);
 select throws_ok($test$select public.freeze_event_roster_v2(current_setting('entry.empty')::uuid)$test$,'22023');
 select ok((public.get_managed_event_v2(current_setting('entry.empty')::uuid)->'roster_frozen_at'='null'::jsonb), 'empty freeze rolled back');
@@ -199,8 +255,7 @@ do $test$
 declare i integer; id uuid;
 begin
   for i in 1..201 loop
-    id:=(public.create_event_v2('e1710000-0000-4000-8000-000000000001',md5('entry-page-'||i)::uuid,
-      'Page synthetic '||i,'2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])->>'event_id')::uuid;
+    id:=('e1750000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid;
     perform public.assign_event_staff_v2(id,'e1700000-0000-4000-8000-000000000003');
   end loop;
 end;

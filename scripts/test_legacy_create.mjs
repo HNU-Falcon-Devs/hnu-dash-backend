@@ -84,19 +84,42 @@ assert.equal(db("select count(*) from public.attendance_records where event_id=:
 console.log('S07 legacy cold update, checkpoint, roster, assignment, open, close, finalization and replay PASS');
 const denied=async(label,promise)=>{const x=await promise;assert(!x.ok&&x.data?.code==='42501'&&[401,403].includes(x.status),label+' '+x.status+' '+x.data?.code);console.log('S07 deny PASS',label,x.status,x.data.code);};
 const createArgs={p_organization_id:org,p_request_id:randomUUID(),p_title:'S07 v2 registered',p_starts_at:body.starts_at,p_ends_at:body.ends_at,p_target_year_levels:[6]};
-const v2=await good(head,'create_event_v2',createArgs),v2Replay=await good(head,'create_event_v2',createArgs);
-assert.equal(v2.policy_version,2);assert.equal(v2.state,'DRAFT');assert.equal(v2.replayed,false);assert.equal(v2Replay.replayed,true);assert.deepEqual({...v2Replay,replayed:false},v2);
-assert.equal(db("select count(*) from offline_b1_private.event_creation_receipts where event_id=:'event';",{event:v2.event_id}),'1');
+const v1EventId=randomUUID();
+db(`set timezone='UTC';
+with e as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,policy_version,state,created_at)
+  values (:'event',:'org',:'creator',:'title',:'starts_at'::timestamptz,:'ends_at'::timestamptz,array[6]::smallint[],2,'DRAFT',clock_timestamp())
+  returning id,created_at
+)
+insert into offline_b1_private.event_creation_receipts(event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select id,:'creator',:'org',:'request_id',
+  jsonb_build_object('title',:'title','starts_at',:'starts_at'::timestamptz,'ends_at',:'ends_at'::timestamptz,
+    'target_year_levels',array[6]::smallint[]),created_at
+from e;`,{event:v1EventId,org,creator:head.id,title:createArgs.p_title,starts_at:createArgs.p_starts_at,ends_at:createArgs.p_ends_at,request_id:createArgs.p_request_id});
+const v1=await good(head,'create_event_v2',createArgs),v1Replay=await good(head,'create_event_v2',createArgs);
+assert.equal(v1.policy_version,2);assert.equal(v1.state,'DRAFT');assert.equal(v1.replayed,true);assert.equal(v1Replay.replayed,true);
+assert.deepEqual(v1Replay,v1);
+assert.equal(db("select count(*) from offline_b1_private.event_creation_receipts where event_id=:'event';",{event:v1EventId}),'1');
 const snapshot=()=>db("select jsonb_build_object('events',(select jsonb_agg(to_jsonb(e) order by id) from public.events e where organization_id in (:'org',:'other')),'receipts',(select jsonb_agg(to_jsonb(r) order by event_id) from offline_b1_private.event_creation_receipts r where organization_id=:'org'));",{org,other});
 const before=snapshot();
+const retired=async(label,who)=>{const x=await rpc(who,'create_event_v2',{...createArgs,p_request_id:randomUUID()});assert(!x.ok&&x.status===500&&x.data?.code==='55000',label+' unreceipted v1 creation '+x.status+' '+x.data?.code);console.log('S07 retire PASS',label,x.status,x.data.code);};
+await retired('head',head);
+await retired('admin',admin);
+assert.equal(snapshot(),before,'unreceipted v1 denials leave events and receipts unchanged');
+
 for(const [label,token] of [['foreign',foreign.token],['staff',staff.token],['unverified',unverified.token],['anon',anon]]){
   await denied(label+' v1 creation',req('/rest/v1/events',token,anon,body));
 }
 for(const [label,who] of [['head',head],['admin',admin]]){
   await denied(label+' direct v2 insert with gate enabled',req('/rest/v1/events',who.token,anon,{...body,policy_version:2}));
-  await denied(label+' direct v2 update',req('/rest/v1/events?id=eq.'+v2.event_id,who.token,anon,{title:'denied'},'return=representation','PATCH'));
-  await denied(label+' direct v2 downgrade',req('/rest/v1/events?id=eq.'+v2.event_id,who.token,anon,{policy_version:1},'return=representation','PATCH'));
+  await denied(label+' direct v2 update',req('/rest/v1/events?id=eq.'+v1.event_id,who.token,anon,{title:'denied'},'return=representation','PATCH'));
+  await denied(label+' direct v2 downgrade',req('/rest/v1/events?id=eq.'+v1.event_id,who.token,anon,{policy_version:1},'return=representation','PATCH'));
 }
 await denied('foreign v2 creation',rpc(foreign,'create_event_v2',{...createArgs,p_request_id:randomUUID()}));
 assert.equal(snapshot(),before,'denials leave events and receipts unchanged');
-console.log('S07 registered v2 creation/replay and compatibility fences PASS');
+db("delete from offline_b1_private.entry_enabled_organizations where organization_id=:'org';",{org});
+const replayAfterGateDisabled=await good(head,'create_event_v2',createArgs);
+assert.equal(replayAfterGateDisabled.replayed,true,'receipt replay survives Entry gate removal');
+assert.deepEqual(replayAfterGateDisabled,v1);
+assert.equal(snapshot(),before,'receipt replay after gate removal is read-only');
+console.log('S07 receipt-backed v1 recovery, retired v1 creation and compatibility fences PASS');

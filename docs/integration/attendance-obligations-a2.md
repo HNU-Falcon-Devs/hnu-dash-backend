@@ -2,6 +2,10 @@
 
 Authority: [S00 executable scope](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7438892924), [design](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/22#issuecomment-7438740364). Accepted base `2d9703fd2d79f1e8e3a664b0075b16387c2f21f9`. This is a Backend candidate contract; independent acceptance and coordinated consumer qualification are separate. No real roster, institutional fine policy, release, payment, dispute, LOCKED, student publication or third capture policy is authorized.
 
+## A2-only creation cutover
+
+`create_event_obligations_v2` is the sole supported path for new Policy-2 events. The historical `create_event_v2` RPC remains available only to replay an existing durable obligation-version-1 creation receipt after current identity and manager checks; replay remains valid after Entry allowlist removal. If no receipt exists and the existing verified-identity, manager, active-organization and Entry-gate checks pass, `create_event_v2` returns SQLSTATE `55000` and writes neither an event nor a receipt; if one of those checks denies the request, its existing denial is preserved. A pending client-side v1 intent without a committed receipt is not grandfathered; abandon it and create a new A2 event. This does not alter Policy-1 legacy creation or historical v1 event reads and lifecycle operations.
+
 ## Data and authority
 
 Capture policy 2 is unchanged. Existing events have historical obligation version 1, including unregistered B2 fixtures; new A2 events alone have an immutable private version 2 discriminator and versioned creation receipt. No conversion. Historical attendance_records acquire version 1 and NULL assessed_centavos; never infer historical amounts. A2 gate `offline_b1_private.a2_enabled_organizations` is empty by default, independently of Entry gate. Both required for new creation, neither revokes prior exact authorized replay or draining. Only separately authorized privileged synthetic operator may enable. Private A2 tables and helpers denied to ordinary roles and service_role; manager RPCs security definer with qualified relations/empty search path, authenticated EXECUTE only. Existing Head/Admin live authority and event-first parent lock for mutations; no user-supplied actor/category override. Admin-only population writes, Head/Admin scoped reads. Active organization for setup writes and preview. Staff must have existing live assignment and verified Staff membership. No implicit collection from membership or obligations.
@@ -16,19 +20,19 @@ Checkpoints: arbitrary IN/OUT, no pairing; existing label, schedule/window, sort
 
 ## RPC contract
 
-All new names have named arguments as below, return JSON; UUIDs nonnull, bounded paging 1..200, default 100 for entry/preview/roster, 200 coverage/results, offset 0. Explicit offset-aware input times; UTC output for events. Error 42501 unauthorized/unknown/wrong version; 22023 malformed/invalid/empty candidate or rate; 55000 stale/state; 23505 request/ID conflict; 55P03 lock contention. Refresh and explicitly reconfirm ambiguous non-receipted writes. Retain exact actor/request and original normalized payload on ambiguous create; shared actor/request namespace with original create, cross-version conflict; current scope required for replay. Historical receipt fields preserved. Exact authorized finalize retry returns original audit/counts with replayed=true, no rewrite.
+All new names have named arguments as below, return JSON; UUIDs nonnull, bounded paging 1..200, default 100 for entry/preview/roster, 200 coverage/results, offset 0. Explicit offset-aware input times; UTC output for events. Error 42501 unauthorized/unknown/wrong version; 22023 malformed/invalid/empty candidate or rate; 55000 stale/state, inactive organization, or retired unreceipted v1 creation; 23505 request/ID conflict; 55P03 lock contention. Refresh and explicitly reconfirm ambiguous non-receipted writes. Retain exact actor/request and original normalized payload on ambiguous create; shared actor/request namespace with original create, cross-version conflict; current scope required for replay. Historical receipt fields preserved. Exact authorized finalize retry returns original audit/counts with replayed=true, no rewrite.
 
 | RPC | Named args | Result |
 |---|---|---|
 | get_organization_population_v2 | p_organization_id | obligation_version, organization_id, pairs |
 | set_organization_population_v2 | p_organization_id,p_pairs jsonb | same |
-| create_event_obligations_v2 | p_organization_id,p_request_id,p_title,p_starts_at,p_ends_at,p_audience jsonb | existing create receipt + obligation_version |
+| create_event_obligations_v2 | p_organization_id,p_request_id,p_title,p_starts_at,p_ends_at,p_audience jsonb | sole new Policy-2 creation path; existing create receipt + obligation_version |
 | update_draft_event_obligations_v2 | p_event_id,p_title,p_starts_at,p_ends_at,p_audience | policy_version,obligation_version,event_id,state |
 | save_event_checkpoint_obligations_v2 | existing Entry save args + p_regular_required boolean,p_regular_rate_centavos integer,p_officer_required boolean,p_officer_rate_centavos integer | existing checkpoint receipt + obligation_version, four category fields |
 | preview_event_obligations_v2 | p_event_id,p_limit,p_offset,p_expected_token text default null | policy_version,obligation_version,event_id,preview_token,total,items,checkpoints,regular_count,officer_count,unresolved_officer_count,can_freeze |
 | get_event_unresolved_officers_v2 | p_event_id,p_expected_token,p_limit,p_offset | policy_version,obligation_version,event_id,preview_token,total,items(user_id,reason) |
 | freeze_event_obligations_v2 | p_event_id,p_expected_token | policy_version,obligation_version,event_id,roster_frozen_at,roster_count |
-| list_managed_events_obligations_v2 | p_organization_id,p_limit,p_offset | Entry list envelope plus obligation_version; A2-only items |
+| list_managed_events_obligations_v2 | p_organization_id,p_limit,p_offset | Entry list envelope plus obligation_version and A2-only items. `creation_enabled` is true when the organization is active and on both the Entry and A2 allowlists. This is a preflight indication only. `create_event_obligations_v2` enforces admission on the server. |
 | get_managed_event_obligations_v2 | p_event_id | Entry detail with obligation_version, audience instead of target_year_levels; checkpoint category flags/rates |
 | get_event_roster_obligations_v2 | p_event_id,p_limit,p_offset | Entry roster envelope + obligation_version; rows include category |
 | get_event_checkpoint_coverage_obligations_v2 | p_event_id,p_limit,p_offset | B2 coverage array plus per-row obligation_version, category, required, rate_centavos, missed_centavos |
