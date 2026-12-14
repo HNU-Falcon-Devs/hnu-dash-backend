@@ -224,7 +224,7 @@ def races():
     assert sql(f"select count(*) from offline_b1_private.event_creation_receipts where organization_id='{ORG}';") == "2"
 
     retired = b1.session("entry-create-retired", HEAD, create(99))
-    b1.result(retired, "55000")
+    b1.result(retired, "Policy-2 obligation-version-1 creation is retired")
     assert sql(f"select count(*) from public.events where organization_id='{ORG}';") == "2"
     assert sql(f"select count(*) from offline_b1_private.event_creation_receipts where organization_id='{ORG}';") == "2"
 
