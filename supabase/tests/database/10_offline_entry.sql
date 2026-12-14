@@ -68,11 +68,11 @@ select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-00
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Null years','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,null]::smallint[])$test$,'22023');
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Infinite event','2090-01-01T09:00:00Z','infinity',array[5]::smallint[])$test$,'22023');
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000003','Unreceipted v1 request','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])$test$,'55000','unreceipted v1 creation retired');
+reset role;
 select is(
   (select (select count(*)::text from public.events where organization_id='e1710000-0000-4000-8000-000000000001')||':'||
           (select count(*)::text from offline_b1_private.event_creation_receipts where organization_id='e1710000-0000-4000-8000-000000000001')),
   '2:0','retired v1 request creates neither event nor receipt');
-reset role;
 with e as (
   insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,policy_version,state,created_at)
   values ('e1720000-0000-4000-8000-000000000003','e1710000-0000-4000-8000-000000000001','e1700000-0000-4000-8000-000000000002','Entry synthetic original','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[4,5]::smallint[],2,'DRAFT',clock_timestamp())
