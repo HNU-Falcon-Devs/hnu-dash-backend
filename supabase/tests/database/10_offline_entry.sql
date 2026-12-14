@@ -205,7 +205,35 @@ select is((current_setting('entry.opened')::jsonb->>'prepared_assignment_count')
 select is((current_setting('entry.opened')::jsonb->>'active_assignment_count')::text,('1')::text,'effective active Staff counted');
 select throws_ok($test$select public.open_event_v2((current_setting('entry.receipt')::jsonb->>'event_id')::uuid,true)$test$,'55000');
 select is((public.get_managed_event_v2((current_setting('entry.receipt')::jsonb->>'event_id')::uuid)->>'opened_at')::text,(current_setting('entry.opened')::jsonb->>'opened_at')::text,'original opening retained');
-select set_config('entry.warning',(public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000003','Warning event','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])->>'event_id')::text,true);
+reset role;
+with fixtures(event_id,request_id,title,target_year_levels) as (
+  values
+    ('e1720000-0000-4000-8000-000000000005'::uuid,'e1740000-0000-4000-8000-000000000003'::uuid,'Warning event'::text,array[5]::smallint[]),
+    ('e1720000-0000-4000-8000-000000000006'::uuid,'e1740000-0000-4000-8000-000000000004'::uuid,'Empty roster'::text,array[6]::smallint[])
+  union all
+  select ('e1750000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid,
+    ('e1760000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid,
+    'Page synthetic '||i,array[5]::smallint[]
+  from generate_series(1,201) i
+), inserted as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,
+    policy_version,state,created_at)
+  select event_id,'e1710000-0000-4000-8000-000000000001','e1700000-0000-4000-8000-000000000002',
+    title,'2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',target_year_levels,2,'DRAFT',clock_timestamp()
+  from fixtures
+  returning id,title,starts_at,ends_at,target_year_levels,created_at
+)
+insert into offline_b1_private.event_creation_receipts
+  (event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select i.id,'e1700000-0000-4000-8000-000000000002','e1710000-0000-4000-8000-000000000001',
+  f.request_id,jsonb_build_object('title',i.title,'starts_at',i.starts_at,'ends_at',i.ends_at,
+    'target_year_levels',i.target_year_levels),i.created_at
+from inserted i join fixtures f on f.event_id=i.id;
+set local role authenticated;
+select set_config('request.jwt.claim.sub','e1700000-0000-4000-8000-000000000002',true);
+select set_config('entry.warning','e1720000-0000-4000-8000-000000000005',true);
+select set_config('entry.empty','e1720000-0000-4000-8000-000000000006',true);
+-- Historical warning fixture was seeded with the other v1 event receipts above.
 select set_config('entry.warning_cp',(public.save_event_checkpoint_v2(current_setting('entry.warning')::uuid,'e1730000-0000-4000-8000-000000000003','create','Checkpoint A','IN','2090-01-01T10:00:00Z','2090-01-01T11:00:00Z',1))::text,true);
 select set_config('entry.warning_freeze',(public.freeze_event_roster_v2(current_setting('entry.warning')::uuid))::text,true);
 select throws_ok($test$select public.open_event_v2(current_setting('entry.warning')::uuid,null)$test$,'22023');
@@ -213,7 +241,7 @@ select throws_ok($test$select public.open_event_v2(current_setting('entry.warnin
 select set_config('entry.warning_open',(public.open_event_v2(current_setting('entry.warning')::uuid,true))::text,true);
 select is((current_setting('entry.warning_open')::jsonb->>'prepared_assignment_count')::text,('0')::text,'explicit warning allows zero prepared');
 select is((current_setting('entry.warning_open')::jsonb->>'active_assignment_count')::text,('0')::text,'explicit warning allows zero assignments');
-select set_config('entry.empty',(public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000004','Empty roster','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[6]::smallint[])->>'event_id')::text,true);
+-- Historical empty-roster fixture was seeded with the other v1 event receipts above.
 select set_config('entry.empty_cp',(public.save_event_checkpoint_v2(current_setting('entry.empty')::uuid,'e1730000-0000-4000-8000-000000000004','create','Checkpoint A','IN','2090-01-01T10:00:00Z','2090-01-01T11:00:00Z',1))::text,true);
 select throws_ok($test$select public.freeze_event_roster_v2(current_setting('entry.empty')::uuid)$test$,'22023');
 select ok((public.get_managed_event_v2(current_setting('entry.empty')::uuid)->'roster_frozen_at'='null'::jsonb), 'empty freeze rolled back');
@@ -227,8 +255,7 @@ do $test$
 declare i integer; id uuid;
 begin
   for i in 1..201 loop
-    id:=(public.create_event_v2('e1710000-0000-4000-8000-000000000001',md5('entry-page-'||i)::uuid,
-      'Page synthetic '||i,'2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])->>'event_id')::uuid;
+    id:=('e1750000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid;
     perform public.assign_event_staff_v2(id,'e1700000-0000-4000-8000-000000000003');
   end loop;
 end;
