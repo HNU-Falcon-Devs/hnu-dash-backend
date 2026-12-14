@@ -156,6 +156,16 @@ select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-00
 set local role authenticated;
 select set_config('request.jwt.claim.sub','e1700000-0000-4000-8000-000000000007',true);
 select throws_ok($test$select public.list_assigned_events_v2()$test$,'42501');
+reset role;
+with e as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,policy_version,state,created_at)
+  values ('e1720000-0000-4000-8000-000000000004','e1710000-0000-4000-8000-000000000001','e1700000-0000-4000-8000-000000000001','Separate actor request','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[4,5]::smallint[],2,'DRAFT',clock_timestamp())
+  returning id,created_at
+)
+insert into offline_b1_private.event_creation_receipts(event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select id,'e1700000-0000-4000-8000-000000000001','e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001',
+  jsonb_build_object('title','Separate actor request','starts_at','2090-01-01T09:00:00Z'::timestamptz,'ends_at','2090-01-01T14:00:00Z'::timestamptz,'target_year_levels',array[4,5]::smallint[]),created_at
+from e;
 set local role authenticated;
 select set_config('request.jwt.claim.sub','e1700000-0000-4000-8000-000000000001',true);
 select is((public.get_managed_event_v2((current_setting('entry.receipt')::jsonb->>'event_id')::uuid)->>'role')::text,('admin')::text,'platform admin scoped detail');
