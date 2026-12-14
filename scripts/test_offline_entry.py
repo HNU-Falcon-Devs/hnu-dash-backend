@@ -159,6 +159,7 @@ def seed_v1(i):
     event = ident(3, i)
     title = f"Entry race {i}"
     sql(f"""
+set timezone='UTC';
 with e as (
   insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,
     policy_version,state,created_at)
