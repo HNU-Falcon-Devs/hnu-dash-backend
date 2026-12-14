@@ -1,6 +1,6 @@
 -- Entry-B focused tests. Disposable pgTAP transaction, synthetic rows only.
 begin;
-select plan(157);
+select plan(159);
 set local timezone='UTC';
 insert into auth.users(id,instance_id,aud,role,email,email_confirmed_at,created_at,updated_at) values
 ('e1700000-0000-4000-8000-000000000001','00000000-0000-0000-0000-000000000000','authenticated','authenticated','entry-synthetic-1@hnu.edu.ph',now(),now(),now()),
@@ -67,9 +67,27 @@ select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-00
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Bad years','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,5]::smallint[])$test$,'22023');
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Null years','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,null]::smallint[])$test$,'22023');
 select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000002','Infinite event','2090-01-01T09:00:00Z','infinity',array[5]::smallint[])$test$,'22023');
+select throws_ok($test$select public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000003','Unreceipted v1 request','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5]::smallint[])$test$,'55000','unreceipted v1 creation retired');
+select is(
+  (select (select count(*)::text from public.events where organization_id='e1710000-0000-4000-8000-000000000001')||':'||
+          (select count(*)::text from offline_b1_private.event_creation_receipts where organization_id='e1710000-0000-4000-8000-000000000001')),
+  '2:0','retired v1 request creates neither event nor receipt');
+reset role;
+with e as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,policy_version,state,created_at)
+  values ('e1720000-0000-4000-8000-000000000003','e1710000-0000-4000-8000-000000000001','e1700000-0000-4000-8000-000000000002','Entry synthetic original','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[4,5]::smallint[],2,'DRAFT',clock_timestamp())
+  returning id,created_at
+)
+insert into offline_b1_private.event_creation_receipts(event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select id,'e1700000-0000-4000-8000-000000000002','e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001',
+  jsonb_build_object('title','Entry synthetic original','starts_at','2090-01-01T09:00:00Z'::timestamptz,'ends_at','2090-01-01T14:00:00Z'::timestamptz,'target_year_levels',array[4,5]::smallint[]),created_at
+from e;
+delete from offline_b1_private.entry_enabled_organizations where organization_id='e1710000-0000-4000-8000-000000000001';
+set local role authenticated;
+select set_config('request.jwt.claim.sub','e1700000-0000-4000-8000-000000000002',true);
 select set_config('entry.receipt',(public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001','  Entry synthetic original  ','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,4]::smallint[]))::text,true);
 select is(((select array_agg(k order by k) from jsonb_object_keys(current_setting('entry.receipt')::jsonb) k))::text,(array['created_at','created_by','event_id','organization_id','policy_version','replayed','request_id','state']::text[])::text,'creation receipt exact keys');
-select is((current_setting('entry.receipt')::jsonb->>'replayed')::text,('false')::text,'first creation original');
+select is((current_setting('entry.receipt')::jsonb->>'replayed')::text,('true')::text,'receipt-backed recovery replay');
 select is((current_setting('entry.receipt')::jsonb->>'created_by')::text,('e1700000-0000-4000-8000-000000000002')::text,'server actor');
 select is((public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001','Entry synthetic original','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[4,5]::smallint[]) - 'replayed')::text,(current_setting('entry.receipt')::jsonb - 'replayed')::text,'normalized replay preserves receipt');
 select is((public.create_event_v2('e1710000-0000-4000-8000-000000000001','e1740000-0000-4000-8000-000000000001','Entry synthetic original','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[5,4]::smallint[])->>'replayed')::text,('true')::text,'exact retry replayed');
