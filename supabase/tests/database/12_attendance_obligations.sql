@@ -42,8 +42,21 @@ select set_config('request.jwt.claim.sub','a2200000-0000-4000-8000-000000000002'
 select set_config('a2.event',public.create_event_obligations_v2('a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000001','A2 synthetic','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z','{"regular":{"mode":"selected","pairs":[{"program_code":"BSIT","year_level":1}]},"officer":{"mode":"all_eligible","pairs":[]}}'::jsonb)->>'event_id',true);
 select is((public.create_event_obligations_v2('a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000001','A2 synthetic','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z','{"regular":{"mode":"selected","pairs":[{"program_code":"BSIT","year_level":1}]},"officer":{"mode":"all_eligible","pairs":[]}}'::jsonb)->>'replayed')::boolean,true,'creation replay');
 select throws_ok($t$select public.create_event_v2('a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000001','A2 synthetic','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[1]::smallint[])$t$,'23505');
+select throws_ok($t$select public.create_event_v2('a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000004','A2 retired v1','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[1]::smallint[])$t$,'55000','fresh obligation-v1 creation rejected');
 select is((public.list_managed_events_v2('a2100000-0000-4000-8000-000000000001')->>'total')::int,0,'old list does not expose A2');
 select is((public.list_managed_events_obligations_v2('a2100000-0000-4000-8000-000000000001')->>'total')::int,1,'A2 list');
+reset role;
+with e as (
+  insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,policy_version,state,created_at)
+  values ('a2600000-0000-4000-8000-000000000001','a2100000-0000-4000-8000-000000000001','a2200000-0000-4000-8000-000000000002','A2 legacy collision','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[1]::smallint[],2,'DRAFT',clock_timestamp())
+  returning id,created_at
+)
+insert into offline_b1_private.event_creation_receipts(event_id,creator_id,organization_id,request_id,original_payload,created_at)
+select id,'a2200000-0000-4000-8000-000000000002','a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000002',
+  jsonb_build_object('title','A2 legacy collision','starts_at','2090-01-01T09:00:00Z'::timestamptz,'ends_at','2090-01-01T14:00:00Z'::timestamptz,'target_year_levels',array[1]::smallint[]),created_at
+from e;
+set local role authenticated;
+select set_config('request.jwt.claim.sub','a2200000-0000-4000-8000-000000000002',true);
 select set_config('a2.old_event',public.create_event_v2('a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000002','A2 legacy collision','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[1]::smallint[])->>'event_id',true);
 select throws_ok($t$select public.create_event_obligations_v2('a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000002','A2 legacy collision','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z','{"regular":{"mode":"selected","pairs":[{"program_code":"BSIT","year_level":1}]},"officer":{"mode":"disabled","pairs":[]}}'::jsonb)$t$,'23505');
 select is((public.create_event_v2('a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000002','A2 legacy collision','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z',array[1]::smallint[])->>'replayed')::boolean,true,'old creation receipt remains replayable after A2 conflict');
