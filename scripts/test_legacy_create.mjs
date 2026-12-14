@@ -85,7 +85,8 @@ console.log('S07 legacy cold update, checkpoint, roster, assignment, open, close
 const denied=async(label,promise)=>{const x=await promise;assert(!x.ok&&x.data?.code==='42501'&&[401,403].includes(x.status),label+' '+x.status+' '+x.data?.code);console.log('S07 deny PASS',label,x.status,x.data.code);};
 const createArgs={p_organization_id:org,p_request_id:randomUUID(),p_title:'S07 v2 registered',p_starts_at:body.starts_at,p_ends_at:body.ends_at,p_target_year_levels:[6]};
 const v1EventId=randomUUID();
-db(`with e as (
+db(`set timezone='UTC';
+with e as (
   insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,target_year_levels,policy_version,state,created_at)
   values (:'event',:'org',:'creator',:'title',:'starts_at'::timestamptz,:'ends_at'::timestamptz,array[6]::smallint[],2,'DRAFT',clock_timestamp())
   returning id,created_at
@@ -105,10 +106,7 @@ const retired=async(label,who)=>{const x=await rpc(who,'create_event_v2',{...cre
 await retired('head',head);
 await retired('admin',admin);
 assert.equal(snapshot(),before,'unreceipted v1 denials leave events and receipts unchanged');
-db("delete from offline_b1_private.entry_enabled_organizations where organization_id=:'org';",{org});
-const replayAfterGateDisabled=await good(head,'create_event_v2',createArgs);
-assert.equal(replayAfterGateDisabled.replayed,true,'receipt replay survives Entry gate removal');
-assert.deepEqual(replayAfterGateDisabled,v1);
+
 for(const [label,token] of [['foreign',foreign.token],['staff',staff.token],['unverified',unverified.token],['anon',anon]]){
   await denied(label+' v1 creation',req('/rest/v1/events',token,anon,body));
 }
@@ -119,4 +117,9 @@ for(const [label,who] of [['head',head],['admin',admin]]){
 }
 await denied('foreign v2 creation',rpc(foreign,'create_event_v2',{...createArgs,p_request_id:randomUUID()}));
 assert.equal(snapshot(),before,'denials leave events and receipts unchanged');
+db("delete from offline_b1_private.entry_enabled_organizations where organization_id=:'org';",{org});
+const replayAfterGateDisabled=await good(head,'create_event_v2',createArgs);
+assert.equal(replayAfterGateDisabled.replayed,true,'receipt replay survives Entry gate removal');
+assert.deepEqual(replayAfterGateDisabled,v1);
+assert.equal(snapshot(),before,'receipt replay after gate removal is read-only');
 console.log('S07 receipt-backed v1 recovery, retired v1 creation and compatibility fences PASS');
