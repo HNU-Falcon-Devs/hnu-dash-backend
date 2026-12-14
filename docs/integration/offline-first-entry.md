@@ -24,7 +24,7 @@ Staff item: `event_id,organization_id,assignment_id,staff_user_id,title,starts_a
 
 | RPC and named args | Response |
 | --- | --- |
-| `list_managed_events_v2(p_organization_id uuid,p_limit integer=100,p_offset integer=0)` | policy_version, organization_id, creation_enabled (Entry allowlist status only; does not authorize new v1 creation after cutover), items (manager event items ordered starts_at DESC,id ASC), total |
+| `list_managed_events_v2(p_organization_id uuid,p_limit integer=100,p_offset integer=0)` | policy_version, organization_id, creation_enabled, items (manager event items ordered starts_at DESC,id ASC), total. `creation_enabled` is true when the organization is active and on the Entry allowlist. This status does not authorize new Policy-2 v1 creation after the A2-only cutover. |
 | `get_managed_event_v2(p_event_id uuid)` | Manager event item plus actor_id, role (head/admin/head_admin), checkpoints (checkpoint_id,label,direction,sort_order,opens_at,closes_at; sort_order,id), roster_count (null until frozen), active_assignment_count, prepared_assignment_count, capabilities (can_edit,can_freeze,can_assign,can_open) |
 | `get_event_roster_v2(p_event_id uuid,p_limit integer=100,p_offset integer=0)` | policy_version,event_id,total,items (student_id,student_name,program_code,year_level,frozen_at; student_id COLLATE C); frozen only |
 

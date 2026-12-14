@@ -32,7 +32,7 @@ All new names have named arguments as below, return JSON; UUIDs nonnull, bounded
 | preview_event_obligations_v2 | p_event_id,p_limit,p_offset,p_expected_token text default null | policy_version,obligation_version,event_id,preview_token,total,items,checkpoints,regular_count,officer_count,unresolved_officer_count,can_freeze |
 | get_event_unresolved_officers_v2 | p_event_id,p_expected_token,p_limit,p_offset | policy_version,obligation_version,event_id,preview_token,total,items(user_id,reason) |
 | freeze_event_obligations_v2 | p_event_id,p_expected_token | policy_version,obligation_version,event_id,roster_frozen_at,roster_count |
-| list_managed_events_obligations_v2 | p_organization_id,p_limit,p_offset | Entry list envelope plus obligation_version; A2-only items |
+| list_managed_events_obligations_v2 | p_organization_id,p_limit,p_offset | Entry list envelope plus obligation_version and A2-only items. `creation_enabled` is true when the organization is active and on both the Entry and A2 allowlists. This is a preflight indication only. `create_event_obligations_v2` enforces admission on the server. |
 | get_managed_event_obligations_v2 | p_event_id | Entry detail with obligation_version, audience instead of target_year_levels; checkpoint category flags/rates |
 | get_event_roster_obligations_v2 | p_event_id,p_limit,p_offset | Entry roster envelope + obligation_version; rows include category |
 | get_event_checkpoint_coverage_obligations_v2 | p_event_id,p_limit,p_offset | B2 coverage array plus per-row obligation_version, category, required, rate_centavos, missed_centavos |
