@@ -58,4 +58,4 @@ above with `alter role authenticator reset pgrst.db_pre_request` and reload.
 Keep migration history intact. To retire the code use a reviewed forward
 migration restoring both original functions before dropping private objects.
 
-Run `scripts/test_closed_alpha.sql` locally on a fresh migrated database.
+The existing `npm run supabase -- test db` check runs `supabase/tests/database/19_closed_alpha.sql` on a fresh migrated database.
