@@ -9,17 +9,22 @@ PR #2 is superseded and is not a supported API. No Middleware/Edge Function.
 For this RPC, **`p_student_id` is the canonical Student ID Number as a
 string**, exactly as stored in the frozen `event_roster.student_id` column
 (e.g. `"00000123456"`). Leading zeros must not be parsed away.
-Allowed format: `^[A-Za-z0-9-]{1,64}$`. This contract does **not** prescribe
-or decode the physical HNU ID's QR content. A Mobile component must not treat
-an opaque QR payload as a student number without a separately approved
-credential mapping/decoding rule.
+Allowed format is `^[A-Za-z0-9-]{1,64}$`. For the [closed alpha](closed-alpha.md)
+only, the owner confirmed that the QR contains the plain-text canonical ID.
+The original image was not independently inspected. This bounded mapping
+for [#9](https://github.com/HNU-Falcon-Devs/hnu-dash-backend/issues/9) applies
+to online and offline capture. It does not establish an institutional standard.
 
-`p_scan_id` is a client-generated UUID, preferably UUIDv4, stable across
-retries. Mobile M2.5 persists a stable UUID with event, checkpoint, and synthetic
-canonical Student ID before immediate online submission through this RPC.
-This describes implemented client behavior, **not** independent device-level
-Mobile–Backend verification. Offline uploads and decoding of physical HNU ID
-QR payloads remain unapproved and outside this contract.
+Use the entire decoded text unchanged, including leading zeros, case and
+hyphens. Reject whitespace, URLs, JSON, non-ASCII and oversized input. Never
+infer a wrapper, normalize, parse numbers or log raw credentials. Show masked
+confirmation. A QR identifies a student and cannot authenticate a person.
+Backend checks the frozen roster and returns the authoritative outcome,
+including unknown IDs and duplicates, without revealing roster membership.
+
+Generate one UUIDv4 after online confirmation. Persist it and the exact
+event, checkpoint and ID before submission. Retry with the unchanged payload.
+Existing offline contracts retain their own capture and upload rules.
 
 ## Ingestion RPC
 
