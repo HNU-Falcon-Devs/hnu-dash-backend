@@ -33,10 +33,10 @@ from generate_series(20,26) n;
 insert into offline_b1_private.event_creation_receipts
   (event_id,creator_id,organization_id,request_id,original_payload,created_at)
 select pg_temp.id(n),pg_temp.id(1),pg_temp.id(10),pg_temp.id(n+100),
-  case when n=24 then '{"obligation_version":2}'::jsonb else '{"fixture":true}'::jsonb end,
+  case when n=26 then '{"obligation_version":2}'::jsonb else '{"fixture":true}'::jsonb end,
   now() from unnest(array[24,26]) n;
 insert into offline_b1_private.a2_events(event_id,audience) values
-  (pg_temp.id(24),'{"regular":{"mode":"disabled","pairs":[]},"officer":{"mode":"all_eligible","pairs":[]}}');
+  (pg_temp.id(26),'{"regular":{"mode":"disabled","pairs":[]},"officer":{"mode":"all_eligible","pairs":[]}}');
 select set_config('request.jwt.claim.sub',pg_temp.id(1)::text,true);
 insert into public.event_checkpoints(id,event_id,label,direction,opens_at,closes_at)
 values(pg_temp.id(30),pg_temp.id(20),'Synthetic checkpoint','IN','2090-01-01 09:00Z','2090-01-01 10:00Z');
@@ -78,7 +78,7 @@ select is(pg_temp.summary(20),jsonb_build_object(
   'ends_at','2090-01-01 10:00Z'::timestamptz,'state','OPEN','assigned',false),
   'exact minimal unassigned legacy summary');
 select is(pg_temp.summary(21)->>'assigned','true','assigned legacy draft visible');
-select is(pg_temp.summary(24)->>'assigned','true','registered A2 successor assignment visible');
+select is(pg_temp.summary(24)->>'assigned','true','registered successor assignment visible');
 select ok(pg_temp.summary(22) is null and pg_temp.summary(23) is null
   and pg_temp.summary(25) is null and pg_temp.summary(26) is null,
   'unassigned drafts, foreign events and unregistered fixture excluded');
@@ -111,6 +111,7 @@ select throws_ok('select public.prepare_offline_capture_v2(pg_temp.id(24),pg_tem
 select set_config('request.jwt.claim.sub',pg_temp.id(1)::text,true);
 select is(jsonb_array_length(pg_temp.events()),5,'Head sees authorized drafts and opened summaries');
 select is(pg_temp.summary(21)->>'assigned','false','Head membership does not imply Staff assignment');
+select is(pg_temp.summary(26)->>'policy_version','2','registered A2 draft visible to Head');
 select set_config('request.jwt.claim.sub',pg_temp.id(4)::text,true);
 select throws_ok('select pg_temp.events()','42501','Organization unavailable','Admin without membership denied');
 select throws_ok('select pg_temp.people()','42501','Organization unavailable','Admin alone cannot read directory');
