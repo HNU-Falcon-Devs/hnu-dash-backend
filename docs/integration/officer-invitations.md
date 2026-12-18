@@ -34,8 +34,13 @@ Issuance does not search Auth, so a pending result says nothing about account ex
 - Generate one random request UUID per confirmed intent. Reuse the identical payload
   on transport ambiguity. The issuer and UUID identify the retained result. A changed
   organization, authority revision, event set or retained address gives
-  `request_mismatch`. Terminal rows discard the address and cannot be reopened.
-  Never replay an old request after retention. Reissuing requires a new explicit action.
+  `request_mismatch`. Once the terminal row has discarded the address, issuance
+  cannot verify the recipient. Both exact and changed-address retries with otherwise
+  matching inputs return only `{"status":"request_not_replayable"}`. This is a
+  non-success response. Never infer a grant or retry with a fresh UUID automatically.
+  Refresh the authorized list and reconcile by the original invitation ID if known.
+  If the ID is unknown, report the outcome as unconfirmed. Reissuing requires a new
+  explicit action. Never replay an old request after retention.
 - One pending invitation per normalized address and organization. A different request
   receives `pending_conflict` without the existing record. The original issuer or
   an administrator can cancel. A new Head tenure cannot inspect its predecessor's rows.

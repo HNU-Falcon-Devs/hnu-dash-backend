@@ -56,6 +56,8 @@ select is(pg_temp.issue(3,array[pg_temp.id(62)])->>'status','invalid_input','unr
 select is(pg_temp.issue(3,array[pg_temp.id(61),pg_temp.id(60)])->>'status','pending','Head can invite');
 select is(pg_temp.issue(3,array[pg_temp.id(60),pg_temp.id(61)])->>'status','pending','canonical replay');
 select is(pg_temp.issue(3)->>'status','request_mismatch','payload mismatch');
+select is(public.issue_staff_invitation(pg_temp.id(50),pg_temp.id(203),pg_temp.mail(15),
+  array[pg_temp.id(60),pg_temp.id(61)]),'{"status":"request_mismatch"}'::jsonb,'pending recipient mismatch');
 select is(jsonb_array_length(public.list_staff_invitations(pg_temp.id(50))),1,'one visible pending row');
 select is(pg_temp.issue(4)->>'status','pending','empty event list supported');
 select is(pg_temp.issue(5)->>'status','pending','invite bound to Head tenure');
@@ -105,6 +107,13 @@ select ok(exists(select from membership_private.operation_audit where actor_uid=
 select ok(not exists(select from public.profiles where user_id=pg_temp.id(3))
   and not public.is_platform_admin(),'no personal association or admin grant');
 update identity_private.admission set alpha_owner=null;
+-- A cleared address cannot authenticate even an exact retry. Return no prior
+-- outcome or details for either input. Keep issuer, tenure and event set fixed.
+select pg_temp.login(2);
+select is(public.issue_staff_invitation(pg_temp.id(50),pg_temp.id(200+n),pg_temp.mail(recipient),events),
+  '{"status":"request_not_replayable"}'::jsonb, outcome || case when recipient=n then ' exact' else ' changed' end)
+from (values (3,'activated',array[pg_temp.id(60),pg_temp.id(61)]),(4,'cancelled','{}'::uuid[])) t(n,outcome,events)
+cross join lateral (values(n),(15)) r(recipient);
 update public.organization_memberships set revision=revision+2 where user_id=pg_temp.id(2);
 select pg_temp.login(5);
 select is(public.activate_staff_invitations()->>'failed','1','changed Head tenure');
@@ -117,6 +126,10 @@ update public.events set state='SYNCING',closed_at=now(),closed_by=pg_temp.id(1)
 select pg_temp.login(7);
 select is(public.activate_staff_invitations()->>'failed','1','event closed after issuance');
 select pg_temp.login(1);
+select is(public.issue_staff_invitation(pg_temp.id(50),pg_temp.id(200+n),pg_temp.mail(recipient),events),
+  '{"status":"request_not_replayable"}'::jsonb, outcome || case when recipient=n then ' exact' else ' changed' end)
+from (values (6,'expired','{}'::uuid[]),(7,'failed',array[pg_temp.id(60),pg_temp.id(64)])) t(n,outcome,events)
+cross join lateral (values(n),(15)) r(recipient);
 select is(pg_temp.issue(8,array[pg_temp.id(60),pg_temp.id(61)])->>'status','pending','conflict setup');
 insert into public.event_staff(event_id,staff_user_id,assigned_by)
   values(pg_temp.id(61),pg_temp.id(8),pg_temp.id(1));

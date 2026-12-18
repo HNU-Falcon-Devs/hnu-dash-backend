@@ -132,7 +132,10 @@ begin
        or i.event_ids<>ids or (i.email is not null and i.email<>addr) then
       return jsonb_build_object('status','request_mismatch');
     end if;
-    -- Terminal rows no longer retain the address. Never reopen one on replay.
+    -- After erasure we cannot verify the recipient, even on an exact retry.
+    if i.email is null then
+      return jsonb_build_object('status','request_not_replayable');
+    end if;
     return membership_private.invite_view(i);
   end if;
   ts:=clock_timestamp();
