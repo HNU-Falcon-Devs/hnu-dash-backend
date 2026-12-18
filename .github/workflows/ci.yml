@@ -243,6 +243,10 @@ jobs:
         run: |
           npm run supabase -- db reset
           python3 scripts/test_a45_reporting.py runtime
+      - name: Verify Staff invitation API and competing activation
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: "1"
+        run: node scripts/test_officer_invitations.mjs
       - name: Stop local Supabase
         if: always()
         run: npm run supabase -- stop
