@@ -6,7 +6,7 @@ Mission: DASH-BACKEND-INSTITUTIONAL-ROSTER-READ-001. These additive, read-only p
 
 - Both RPCs are `STABLE SECURITY DEFINER` with `SET search_path = ''` and `EXECUTE` granted only to `authenticated` (revoked from `public`, `anon`, and `service_role`).
 - Each call enforces `READ COMMITTED` isolation via `offline_b1_private.a42_read_committed()` (`55000` otherwise) and executes in a single statement snapshot so totals and paginated items are mutually consistent.
-- Live authority is checked on every request via `public.is_platform_admin()` and `public.can_manage_org(uuid)` (both backed by `public.hnu_verified_user()`, including verified `@hnu.edu.ph` email confirmation, non-anonymous account check, and closed-alpha admission). Revocation takes effect immediately without issuing a new JWT.
+- Live authority is checked for each statement via `public.is_platform_admin()` and `public.can_manage_org(uuid)` (both backed by `public.hnu_verified_user()`, including verified `@hnu.edu.ph` email confirmation, non-anonymous account check, and closed-alpha admission). A committed role or admission revocation denies subsequent statements without requiring a new JWT. An in-flight read may complete using its original authorization and data snapshot. An Auth ban flag alone does not revoke otherwise valid database authority.
 - Direct `SELECT` on `public.students` and `offline_b1_private.a2_population` remains revoked for `anon` and `authenticated`.
 - Error codes:
   - `42501`: unauthorized caller, revoked authority, cross-organization scope, inactive organization for a Head, or unknown organization UUID.
