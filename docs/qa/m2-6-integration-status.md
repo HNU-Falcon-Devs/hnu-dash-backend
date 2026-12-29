@@ -128,3 +128,40 @@ EkzD selected **“Accept local QA and prepare release requirements.”** Close 
 Read-only evidence maintenance and release planning may continue independently. Production configuration, hosted fixture/event/role writes, invitation emails, security setting/grant changes, backup/restore, device operations, PR ready/review requests, merges, production signing setup and deployments each require their applicable explicit owner/operator authorization.
 
 **Recommended next practical step:** no new broad QA mission. Ask the Backend owner/operator for the sanctioned Policy 2 QA procedure and have the owner identify a consenting Staff test actor. Keep application PRs parked until repository review is explicitly reopened. Future implementation: Neon Medium with relevant pinned upstream skills preferred over equivalent Armory skills, plus Ponytail. Sol Medium is reserved for substantial milestone-level independent acceptance.
+
+
+## Owner confirmation — hosted dev QA actors and normal PR integration (2026-12-29, 10:55:56–11:00:31 PHT)
+
+**Owner accepted the sequence** hosted development QA → normal PR integration → physical runtime and production preparation at 10:55:56 PHT.
+
+At 11:00:31 PHT the owner confirmed:
+- His own existing account is the intended Backend/Admin operator.
+- His girlfriend consents to act as the separate Staff tester and must authenticate independently using her actual eligible HNU identity.
+- The existing isolated QA organization and its six synthetic students are already ready. Preserve these fixtures; do not create another organization, student set, account, or unrelated record.
+
+### Exact beneficiary scope and minimum ordinary workflow
+
+Only the existing isolated QA organization `qa-dash-isolated`, its existing six synthetic students (`QA-DASH-0001`–`QA-DASH-0006`), the owner's existing Backend/Admin account, and one separate consenting Staff tester. No real student data, other organizations, extra memberships, account creation by the operator, credential sharing, or invitations unless the ordinary app workflow explicitly requires one and the owner separately authorizes it.
+
+1. Owner signs in independently with his existing account and verifies the isolated QA organization in the ordinary app.
+2. Staff tester signs in independently with her existing eligible HNU identity; she controls her own authentication and credentials.
+3. Owner uses the ordinary organization-member UI to assign that already-authenticated identity the Staff role in this QA organization only. Verify role and organization scope through ordinary app reads.
+4. Only after both actors are independently authenticated and the ordinary Staff assignment is visible, attempt normal app event creation for one synthetic QA event using the existing six students.
+
+### Operator-only Policy 2 gate — unresolved Backend decision
+
+Earlier read-only Backend preflight found hosted Policy 2 creation gated by private organization allowlists (`offline_b1_private.entry_enabled_organizations` and `a2_enabled_organizations`) and found no documented designated-operator procedure. The owner's Backend/Admin identity is now confirmed as the intended operator, but that does not establish that the ordinary Admin UI exposes the required operator action or authorize private-table edits, privileged SQL, service-role access, or a bypass.
+
+If ordinary app event creation still reports the operator gate, stop before event creation and ask the Backend maintainer/authorized platform operator to identify the existing documented operator-only procedure for enabling Policy 2 for **only** `qa-dash-isolated`. If no such procedure exists, the responsible Backend owner must decide whether to define a narrow, auditable, least-privilege operator workflow; any implementation/configuration change needs its own explicit authorization and review. Do not improvise a database mutation or weaken the gate.
+
+No hosted role assignment, event creation, invitation, private configuration edit, device action, or other hosted write was performed in this coordination step. Physical camera/process-death/Keystore testing remains deferred until a synthetic event can be created legitimately.
+
+### Normal PR integration — owner intent and governance blocker
+
+Owner wants Web #72 and Mobile #49 integrated as soon as normal repository requirements permit. Latest read-only check: both remain unchanged open drafts at their previously accepted heads; all two required checks succeeded on each exact head; neither has a submitted review. No reviewer request was made.
+
+Both repositories' current `.github/CODEOWNERS` files contain only `* @Syris-EkzD`; the PR author is also the sole CODEOWNER. The author cannot approve their own PR. Thus normal CODEOWNER approval cannot be satisfied by the current owner/author alone. Do not bypass or change branch rules. Practical prerequisite: nominate an independent eligible reviewer and establish them as an additional CODEOWNER through a separately authored, normally reviewed governance change (the current owner can review that separate change as existing CODEOWNER). Once it lands, the independent CODEOWNER can review the exact existing PR heads. Then proceed through Ready-for-review, required checks/review, and separate owner merge authorization. No PR state, branch rule, review request, merge, or deployment was changed here.
+
+### Armory procedure check
+
+Checked current private `Syris-EkzD/WhiteTree-Armory` main, `AGENTS.md`, and relevant `backend-contracts`, `integration-qa`, and `pr-review` skills. Apply read-only-by-default trust-boundary and actor-scope checks; separate inspected CI from live acceptance; stop at undocumented privilege policy; preserve repository-specific review gates. Armory guidance does not grant permissions or override target repository governance.
