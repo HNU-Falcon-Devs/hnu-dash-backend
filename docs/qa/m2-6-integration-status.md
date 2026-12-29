@@ -91,3 +91,40 @@ Same-device duplicates were locally suppressed before submission, explaining sev
 **QA decision:** Sufficient evidence to close local synthetic functional MVP QA for the tested workflow. No further local QA, repeated suites, APK build/install, phone/emulator work or implementation is recommended. Android-runtime-specific camera/process-termination/Keystore qualification is a separate optional boundary requiring a separate owner decision; it does not invalidate this local PASS.
 
 This does not establish hosted QA, physical Android acceptance, production readiness or release/deployment approval. Hosted QA organization/roster and A06 login remained untouched. No real student data, credentials, access-control bypass, product-code changes, commits, merge or deployment.
+
+
+## Owner decision — local QA closure and MVP release preparation (2026-12-29, 10:43:02 PHT)
+
+EkzD selected **“Accept local QA and prepare release requirements.”** Close `DASH-QA-LOCAL-ATTENDANCE-001` as **PASS at its tested local functional boundary**. Defer physical Android camera, OS force-stop and Keystore qualification to a separate milestone. Do not repeat accepted local suites or treat this PASS as hosted, device or production acceptance.
+
+### Read-only release snapshot
+
+- Source `main`: Web `72d29686d27447c8ff9c5e948dab5e80ed88ec72`; Backend `2d827260a26869e89c85e1f522e29c9e8a901735`; Mobile `f202d5bf76fd880968fcccb5a7c0225927abe08d`.
+- Web PR #72 remains draft/open at `a211661e85add317b4348fe52e5223ec021056d5`; Web validation and Vercel Preview Comments PASS; preview deployment READY. No review submissions; merge blocked by review requirement.
+- Mobile PR #49 remains draft/open at `720daf5fffc4a0fdb4003d8ecd2eda56f7846fcc`; Development unsigned release and Repository integrity PASS. No review submissions; merge blocked by review requirement.
+- Web production-target deployment is READY on dev project's current `main` (`72d29686`); PR #72 preview is separate and not production.
+- Supabase `hnu-dash-dev` is ACTIVE_HEALTHY, PostgreSQL 17.11, with 32 migrations recorded. Health issues: none reported.
+- Documentation PR #64 remains draft/open; latest documentation CI was IN_PROGRESS when checked.
+
+### Genuine release requirements
+
+1. **Normal repository governance:** preserve #72/#49 as drafts while review-request authorization remains withdrawn. When the owner reopens integration: author marks Ready, request legitimate required CODEOWNER/independent review, obtain approval on exact heads, confirm CI, then seek separate exact-SHA merge authorization. No bypass. PR #64 is documentation-only and follows normal governance.
+2. **Production environment:** current evidence is a development project and dev deployment, not a separately qualified production environment. Responsible owner/operator must identify production projects/domains, environment configuration, OAuth redirects, migration plan and rollback approach before any production deployment.
+3. **Hosted Policy 2 QA:** no hosted event was created; Backend gate remains closed and no sanctioned operator enablement procedure was found. Backend owner/operator must identify a documented, approved, least-privilege process for the dedicated synthetic QA organization. No private configuration edits, privileged SQL or access-control bypass.
+4. **Separate Staff actor:** owner must identify/consent to a second test identity; assign through ordinary authorized UI. Sending invitation email needs separate explicit approval.
+5. **Security sign-off:** current Supabase linter reports one anon-executable SECURITY DEFINER function (`check_alpha_request()`), 124 authenticated-executable SECURITY DEFINER functions, and leaked-password protection disabled. The Backend migration explicitly grants the pre-auth request-gate function to anon/authenticated; review intent and deployment context, do not blindly revoke. Backend owner must classify the function grants and decide password protection based on supported auth methods before production. No settings/grants changed.
+6. **Recovery:** AUTH-01A/01B hosted backup/restore remains deferred and unverified. Before real student data/pilot, separately authorize encrypted backup storage, retention/disposal and isolated restore qualification.
+7. **Android release:** current QA APK is debug-signed and Mobile CI's release job is development-unsigned. Before live Android distribution, qualify camera/offline/process-death/Keystore on a physical device and produce a properly signed production artifact using protected signing material. Physical QA is deferred, not passed.
+8. **Clearance/settlement:** natural post-grace clearance/settlement UI remains unqualified. If included in MVP, qualify through ordinary supported lifecycle timing and roles; do not use altered-time fixtures or disabled controls. If excluded, explicitly record it as a non-goal.
+
+### Deferable polish
+
+- DEF-UI-01 secondary-page heading consistency (low priority).
+- Invitation dropdown first-100-per-event-family limitation (known ordinary UX limit).
+- Further visual redesign and nonessential polish.
+
+### Work/authorization boundary
+
+Read-only evidence maintenance and release planning may continue independently. Production configuration, hosted fixture/event/role writes, invitation emails, security setting/grant changes, backup/restore, device operations, PR ready/review requests, merges, production signing setup and deployments each require their applicable explicit owner/operator authorization.
+
+**Recommended next practical step:** no new broad QA mission. Ask the Backend owner/operator for the sanctioned Policy 2 QA procedure and have the owner identify a consenting Staff test actor. Keep application PRs parked until repository review is explicitly reopened. Future implementation: Neon Medium with relevant pinned upstream skills preferred over equivalent Armory skills, plus Ponytail. Sol Medium is reserved for substantial milestone-level independent acceptance.
