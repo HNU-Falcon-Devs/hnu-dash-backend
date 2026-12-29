@@ -67,3 +67,27 @@ If the integrated Mobile/local-Backend evidence is absent, qualify the ordinary 
 - No phone is required for this milestone. Galaxy A06/A16 remain untouched; physical-device local-backend qualification requires a separate decision if later shown necessary.
 - Distinguish inspected historical receipts from newly executed checks. Report exact tested revisions, environment, actors/fixtures, actual results, limitations, cleanup and skills actually loaded.
 - This is a QA continuation, not product/release acceptance. The S00-QA Notion ledger remains the detailed evidence register; this repository document records only the concise cross-repository summary.
+
+
+### DASH-QA-LOCAL-ATTENDANCE-001 — completed local functional workflow (2026-12-29, 10:35 PHT)
+
+**Disposition: PASS at the local Dart-controller + disposable Backend + encrypted-store boundary.** Neon Medium's terminal receipt was verified by the QA coordinator; reported 4/4 steps PASS.
+
+- Reconciled E2E-001 through E2E-004 before execution; did not rerun accepted broad suites.
+- Target: Nitro disposable local harness, Backend `2d827260`, Mobile `f202d5bf`, Flutter 3.47.9, live local test stack. Flutter test completed in 00:06; all tests passed (one test target reported).
+- Two independent synthetic Head and Staff actors used ordinary local authentication. Six fictional roster records; five eligible records frozen; event opened with CP1/CP2/CP3.
+- Local Dart client controller captured three connected and four offline unique scans. Two same-device duplicate attempts were suppressed locally; queue was seven queued / zero submitted before sync.
+- Suspension/store close and fresh encrypted SQLCipher file/controller reopen preserved all seven claims.
+- Head closed to SYNCING; Staff synchronized seven and completed; Head reconciled and finalized.
+- Persisted readback: five records — 0001 PRESENT 2/2; 0002 INCOMPLETE 1/2; 0003 PRESENT 2/2; 0004 INCOMPLETE 1/2; 0005 ABSENT 0/2. 0006 excluded. Seven submitted claims; seven canonical winners.
+- The ₱250 aggregate was computed from verified frozen rates and prior authoritative E2E-001 evidence. This run's readback confirmed persisted count and required checkpoint coverage, **not** an independent aggregate assessment query.
+- Worker reports disposable stack torn down and pre-existing local stacks preserved. Codey inspected canonical working-tree status: no canonical edits or commits; no harness files evidenced in canonical trees.
+- Worker reports loading upstream TDD, debugging-and-error-recovery, incremental-implementation, code-review-and-quality, integration-qa/browser-qa and Ponytail FULL. Context remaining 12.9%, above reset threshold; no reset.
+
+**Limitations:** No Android emulator was installed. Capture and persistence used the local Dart client controller and SQLCipher store reopen, not an Android runtime. Actual camera scanning, OS force-stop behavior and Android Keystore remain unverified. Galaxy A06 Google login was separately PASS; no device or hosted action occurred.
+
+Same-device duplicates were locally suppressed before submission, explaining seven submitted claims/seven winners rather than the provisional nine-claim expectation. This is expected observed behavior, not a reconciliation failure.
+
+**QA decision:** Sufficient evidence to close local synthetic functional MVP QA for the tested workflow. No further local QA, repeated suites, APK build/install, phone/emulator work or implementation is recommended. Android-runtime-specific camera/process-termination/Keystore qualification is a separate optional boundary requiring a separate owner decision; it does not invalidate this local PASS.
+
+This does not establish hosted QA, physical Android acceptance, production readiness or release/deployment approval. Hosted QA organization/roster and A06 login remained untouched. No real student data, credentials, access-control bypass, product-code changes, commits, merge or deployment.
