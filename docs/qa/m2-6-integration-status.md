@@ -35,3 +35,35 @@ These tests use **synthetic** students and isolated Auth accounts. Accepted scan
 ## Maintainer decision
 
 **Accept M2.6 Part B conditionally** for its tested authenticated Web–Backend online workflow. Continue **M2.6 Part C** with Mobile independent integration QA; do not re-run previously passed suites without changed code or a specific risk. Keep overall M2.6 and pilot readiness open. A pass in CI or a synthetic Backend RPC test must never be described as physical-device end-to-end validation.
+
+
+## DASH QA — Local synthetic E2E continuation (2026-12-29)
+
+This dated update records later local synthetic QA evidence and the next bounded qualification target. It does not rewrite the historical M2.6 snapshot above or imply release acceptance.
+
+### Reconciled local evidence
+
+| Area | Baseline | Latest accepted evidence | Boundary / limitation |
+| --- | --- | --- | --- |
+| Backend local schema | `2d827260a26869e89c85e1f522e29c9e8a901735` | 32 migrations; 24/24 pgTAP suites; 1,544/1,544 assertions | Disposable local database and synthetic fixtures only. |
+| Cross-workflow harness | Backend/Web/Mobile local baselines recorded in the S00-QA ledger | 8/8 synthetic functional workflow groups reported PASS, including roster, event preparation, attendance/reconciliation and publication/disputes | Retain the worker's original evidence boundary; not hosted qualification. |
+| Web ordinary journeys | `72d29686d27447c8ff9c5e948dab5e80ed88ec72` | 799/799 suite assertions; 13/13 browser journeys; later 6/6 interactive Chrome journeys and DEF-UI-02 4/4 focused journeys | DEF-UI-02 remains an unmerged candidate in parked PR #72; this evidence does not make it part of `main`. |
+| Mobile automated tests | `f202d5bf76fd880968fcccb5a7c0225927abe08d` | 291/291 Flutter suite and 13/13 isolated DEF-LOCAL-01 timing regression | DEF-LOCAL-01 is test-only and remains an unmerged candidate in parked PR #49. |
+| Physical Android | QA APK on Galaxy A06 | Owner-observed normal hosted sign-in and foreground corroboration PASS | Does not establish local-Backend Mobile E2E or offline attendance capture on-device. |
+
+The six synthetic students and expected Policy-2 outcomes are maintained in the S00-QA evidence ledger. Do not duplicate hosted records or use real student data in local qualification.
+
+### Next bounded QA target
+
+The only targeted gap to reconcile is whether an actual Flutter Mobile client workflow against the disposable local Backend has already been exercised end-to-end. Inspect the retained local E2E-001 through E2E-004 reports and existing harness artifacts first. Do not repeat accepted Web journeys, Backend pgTAP suites or Flutter unit suites without a concrete uncovered boundary.
+
+If the integrated Mobile/local-Backend evidence is absent, qualify the ordinary synthetic Policy-2 flow using the existing disposable harness, existing six fictional students and separate synthetic Head and Staff actors: ordinary Head setup/preview/freeze/open; assigned Staff capture; connected and airplane-mode capture; local persistence through background/force-stop; ordinary `OPEN → SYNCING → FINALIZED` closure, upload/accounting, sealing, reconciliation and finalization. Preserve the canonical expected outcome matrix and accounting totals in the S00-QA ledger. Use normal local authentication and authorization; do not inject privileged sessions, bypass RLS, fabricate actor authority, disable controls, create a new auth stack or modify product code. If an ordinary local authenticated actor/session is unavailable, stop and report the exact prerequisite.
+
+### Governance and exclusions
+
+- Source baselines: Backend `2d827260a26869e89c85e1f522e29c9e8a901735`; Web `72d29686d27447c8ff9c5e948dab5e80ed88ec72`; Mobile `f202d5bf76fd880968fcccb5a7c0225927abe08d`.
+- Use only the existing disposable local harness. Preserve canonical checkouts and prior QA artifacts; no code changes are authorized by this QA task.
+- No hosted QA organization/roster access or mutation, hosted OAuth, email/invitations, privileged gate enablement, backup/restore, APK rebuild/install, merge or deployment.
+- No phone is required for this milestone. Galaxy A06/A16 remain untouched; physical-device local-backend qualification requires a separate decision if later shown necessary.
+- Distinguish inspected historical receipts from newly executed checks. Report exact tested revisions, environment, actors/fixtures, actual results, limitations, cleanup and skills actually loaded.
+- This is a QA continuation, not product/release acceptance. The S00-QA Notion ledger remains the detailed evidence register; this repository document records only the concise cross-repository summary.
