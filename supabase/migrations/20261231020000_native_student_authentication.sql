@@ -1,0 +1,1823 @@
+-- DASH-AUTH-IMPLEMENTATION-001: Native Supabase Student Authentication & Onboarding Contracts
+--
+-- Establishes:
+--   1. Admin/Head-provisioned account security registry (`identity_private.account_security`),
+--      authoritative institutional Google identity registry (`identity_private.institutional_identities`),
+--      and append-only lifecycle audit log (`identity_private.account_lifecycle_audit`).
+--   2. Server-only login identifier resolution (`service_resolve_login_email_v1`),
+--      authorized provisioning (`can_authorize_account_provisioning_v1`,
+--      `service_register_provisioned_account_v1`), and assisted recovery
+--      (`service_initiate_assisted_recovery_v1`).
+--   3. Server-enforced mandatory onboarding:
+--      - Students: BOTH >=12-char password replacement AND verified `@hnu.edu.ph` Google link.
+--      - Non-student officers: >=12-char password replacement (institutional email optional).
+--   4. Recovery session fencing (`fence_sessions_after_recovery_v1`, `session_valid_after`).
+--   5. Removal of obsolete `@hnu.edu.ph` / `students.institutional_email` assumptions from
+--      operational, authorization, roster, attendance, dispute, and Mobile 5-key identity RPCs,
+--      while preserving 100% backward compatibility for existing pre-migration `@hnu.edu.ph` accounts.
+
+begin;
+
+-- =============================================================================
+-- 1. Private identity & security tables
+-- =============================================================================
+
+create table identity_private.account_security (
+  user_id uuid primary key references auth.users(id) on delete restrict,
+  account_kind text not null check (account_kind in ('student', 'non_student_officer')),
+  login_identifier text not null unique check (
+    login_identifier = lower(btrim(login_identifier))
+    and login_identifier collate "C" ~ '^[a-z0-9][a-z0-9._-]{0,63}$'
+  ),
+  display_name text not null check (length(btrim(display_name)) between 1 and 160),
+  must_change_password boolean not null default true,
+  initial_pw_hash_digest text not null check (initial_pw_hash_digest ~ '^[0-9a-f]{64}$'),
+  password_changed_at timestamptz,
+  session_valid_after timestamptz,
+  provisioned_by uuid references auth.users(id) on delete restrict,
+  provisioned_org_id uuid references public.organizations(id) on delete restrict,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table identity_private.institutional_identities (
+  user_id uuid primary key references auth.users(id) on delete restrict,
+  hnu_email text not null unique check (
+    hnu_email = membership_private.valid_email(hnu_email)
+    and hnu_email collate "C" ~ '^[^@[:space:]]+@hnu[.]edu[.]ph$'
+  ),
+  google_identity_id uuid not null unique,
+  linked_at timestamptz not null default now()
+);
+
+create table identity_private.account_lifecycle_audit (
+  id bigint generated always as identity primary key,
+  event_type text not null check (
+    event_type in (
+      'provisioned',
+      'password_rotated',
+      'hnu_linked',
+      'hnu_unlinked',
+      'recovery_fenced',
+      'assisted_recovery'
+    )
+  ),
+  target_user_id uuid not null references auth.users(id) on delete restrict,
+  actor_user_id uuid references auth.users(id) on delete restrict,
+  organization_id uuid references public.organizations(id) on delete restrict,
+  occurred_at timestamptz not null default now()
+);
+
+create function identity_private.prevent_account_audit_mutation()
+returns trigger language plpgsql set search_path = '' as $fn$
+begin
+  raise exception 'Account lifecycle audit rows are immutable' using errcode = '42501';
+end;
+$fn$;
+
+create trigger account_lifecycle_audit_immutable
+  before update or delete on identity_private.account_lifecycle_audit
+  for each row execute function identity_private.prevent_account_audit_mutation();
+
+alter table identity_private.account_security enable row level security;
+alter table identity_private.institutional_identities enable row level security;
+alter table identity_private.account_lifecycle_audit enable row level security;
+
+revoke all on identity_private.account_security,
+  identity_private.institutional_identities,
+  identity_private.account_lifecycle_audit
+  from public, anon, authenticated, service_role;
+revoke all on function identity_private.prevent_account_audit_mutation()
+  from public, anon, authenticated, service_role;
+
+-- =============================================================================
+-- 2. Private identity resolution, uniqueness, and session-fencing helpers
+-- =============================================================================
+
+create function identity_private.unique_hnu_email(n text, uid uuid)
+returns boolean language sql stable security definer set search_path = '' as $fn$
+  select n is not null
+    and uid is not null
+    and membership_private.valid_email(n) = n
+    and not exists (
+      select 1 from auth.users u
+      where u.id <> uid
+        and u.deleted_at is null
+        and membership_private.normalized(u.email) = n
+    )
+    and not exists (
+      select 1 from auth.identities i
+      where i.user_id <> uid
+        and i.provider = 'google'
+        and membership_private.normalized(coalesce(i.email, i.identity_data->>'email', '')) = n
+    )
+    and not exists (
+      select 1 from identity_private.institutional_identities l
+      where l.user_id <> uid
+        and l.hnu_email = n
+    );
+$fn$;
+
+-- Enforces post-recovery session fencing for the caller's own active JWT.
+-- Fails closed if session_valid_after is set and the JWT carries neither session_id nor iat.
+create function identity_private.session_fenced_ok(uid uuid, p_valid_after timestamptz)
+returns boolean language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  v_claims jsonb;
+  v_sid_text text;
+  v_sid uuid;
+  v_iat_text text;
+  v_iat bigint;
+begin
+  if p_valid_after is null then
+    return true;
+  end if;
+  if auth.uid() is distinct from uid then
+    return true;
+  end if;
+
+  v_claims := auth.jwt();
+  v_sid_text := nullif(btrim(coalesce(v_claims->>'session_id', '')), '');
+  if v_sid_text is not null then
+    begin
+      v_sid := v_sid_text::uuid;
+    exception when invalid_text_representation then
+      return false;
+    end;
+    return exists (
+      select 1 from auth.sessions s
+      where s.id = v_sid
+        and s.user_id = uid
+        and (s.not_after is null or s.not_after > now())
+        and s.created_at >= p_valid_after
+    );
+  end if;
+
+  v_iat_text := nullif(btrim(coalesce(v_claims->>'iat', '')), '');
+  if v_iat_text is not null and v_iat_text ~ '^[0-9]+$' then
+    v_iat := v_iat_text::bigint;
+    return to_timestamp(v_iat) >= p_valid_after;
+  end if;
+
+  return false;
+end;
+$fn$;
+
+-- Resolves a user's verified unique @hnu.edu.ph email:
+--   - Provisioned accounts: ONLY from a live verified linked Google identity recorded in
+--     identity_private.institutional_identities.
+--   - Legacy unmigrated accounts: from verified linked Google or strict confirmed primary @hnu.edu.ph.
+create function identity_private.resolved_hnu_email(uid uuid)
+returns text language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  u auth.users%rowtype;
+  v_is_provisioned boolean;
+  v_linked_email text;
+  v_linked_gid uuid;
+  primary_hnu text := null;
+  google_hnu text := null;
+  google_count integer := 0;
+  hnu_addr text := null;
+begin
+  if uid is null then return null; end if;
+  select * into u from auth.users
+   where id = uid
+     and email_confirmed_at is not null
+     and is_anonymous is not true
+     and deleted_at is null
+     and (banned_until is null or banned_until <= now());
+  if not found then return null; end if;
+
+  select exists (select 1 from identity_private.account_security s where s.user_id = uid)
+    into v_is_provisioned;
+
+  if v_is_provisioned then
+    select l.hnu_email, l.google_identity_id
+      into v_linked_email, v_linked_gid
+      from identity_private.institutional_identities l
+     where l.user_id = uid;
+    if v_linked_email is null or v_linked_gid is null then
+      return null;
+    end if;
+    if not exists (
+      select 1 from auth.identities i
+       where i.id = v_linked_gid
+         and i.user_id = uid
+         and i.provider = 'google'
+         and i.identity_data->>'email_verified' = 'true'
+         and membership_private.valid_email(coalesce(i.email, i.identity_data->>'email')) = v_linked_email
+    ) then
+      return null;
+    end if;
+    if not identity_private.unique_hnu_email(v_linked_email, uid) then
+      return null;
+    end if;
+    return v_linked_email;
+  end if;
+
+  if lower(coalesce(u.email, '')) ~ '^[^@[:space:]]+@hnu[.]edu[.]ph$' then
+    primary_hnu := membership_private.valid_email(u.email);
+  end if;
+
+  select count(distinct membership_private.valid_email(coalesce(i.email, i.identity_data->>'email'))),
+         min(membership_private.valid_email(coalesce(i.email, i.identity_data->>'email')))
+    into google_count, google_hnu
+    from auth.identities i
+   where i.user_id = uid
+     and i.provider = 'google'
+     and i.identity_data->>'email_verified' = 'true'
+     and lower(coalesce(i.email, i.identity_data->>'email', '')) ~ '^[^@[:space:]]+@hnu[.]edu[.]ph$';
+
+  if google_count > 1 then return null; end if;
+  if primary_hnu is not null and google_hnu is not null and primary_hnu <> google_hnu then
+    return null;
+  end if;
+
+  hnu_addr := coalesce(google_hnu, primary_hnu);
+  if hnu_addr is null then return null; end if;
+  if not identity_private.unique_hnu_email(hnu_addr, uid) then return null; end if;
+  return hnu_addr;
+end;
+$fn$;
+
+-- Authoritative operational verification predicate shared by hnu_verified_user()
+-- and all organization, event, staff, offline-capture, finalization, and dispute RPCs.
+create function identity_private.is_verified_account(uid uuid)
+returns boolean language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  u auth.users%rowtype;
+  acc identity_private.account_security%rowtype;
+  v_owner uuid;
+  v_has_admission boolean := false;
+  v_hnu text;
+begin
+  if uid is null then return false; end if;
+
+  select true, a.alpha_owner into v_has_admission, v_owner
+    from identity_private.admission a;
+  if not coalesce(v_has_admission, false) then
+    return false;
+  end if;
+
+  select * into u from auth.users
+   where id = uid
+     and email_confirmed_at is not null
+     and is_anonymous is not true
+     and deleted_at is null
+     and (banned_until is null or banned_until <= now());
+  if not found then return false; end if;
+
+  select * into acc from identity_private.account_security s where s.user_id = uid;
+  if found then
+    if acc.must_change_password then
+      return false;
+    end if;
+    if not identity_private.session_fenced_ok(uid, acc.session_valid_after) then
+      return false;
+    end if;
+    if acc.account_kind = 'student' then
+      v_hnu := identity_private.resolved_hnu_email(uid);
+      if v_hnu is null then
+        return false;
+      end if;
+      if v_owner is not null then
+        return identity_private.admitted(v_hnu, uid);
+      end if;
+      return true;
+    end if;
+    -- non_student_officer: institutional email is optional when closed alpha is inactive.
+    if v_owner is not null then
+      v_hnu := identity_private.resolved_hnu_email(uid);
+      if v_hnu is not null then
+        return identity_private.admitted(v_hnu, uid);
+      end if;
+      return uid = v_owner and exists (select 1 from public.platform_admins p where p.user_id = uid);
+    end if;
+    return true;
+  end if;
+
+  -- Legacy pre-migration account path: preserves exact institutional + closed-alpha semantics.
+  return identity_private.admitted(u.email, u.id);
+end;
+$fn$;
+
+-- Resolves an active student_id for either:
+--   - Provisioned student accounts (bound at provisioning via profiles + account_security,
+--     with ZERO requirement that students.institutional_email be populated), or
+--   - Legacy pre-migration @hnu.edu.ph accounts (preserving exact institutional_email matching).
+create function identity_private.resolved_student_id(uid uuid)
+returns text language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  acc identity_private.account_security%rowtype;
+  v_sid text;
+  v_email text;
+begin
+  if uid is null then return null; end if;
+
+  select * into acc from identity_private.account_security s where s.user_id = uid;
+  if found then
+    if acc.account_kind <> 'student' or not identity_private.is_verified_account(uid) then
+      return null;
+    end if;
+    select s.student_id into v_sid
+      from public.profiles p
+      join public.students s on s.student_id = p.student_id
+     where p.user_id = uid
+       and s.active
+       and lower(s.student_id) = acc.login_identifier;
+    return v_sid;
+  end if;
+
+  -- Legacy pre-migration student resolution path.
+  select membership_private.valid_email(u.email) into v_email
+    from auth.users u
+   where u.id = uid
+     and u.email_confirmed_at is not null
+     and u.deleted_at is null;
+  if v_email is null or not identity_private.unique_auth_email(v_email, uid) then
+    return null;
+  end if;
+
+  select s.student_id into v_sid
+    from public.profiles p
+    join public.students s on s.student_id = p.student_id
+   where p.user_id = uid
+     and s.active
+     and s.institutional_email = v_email;
+  return v_sid;
+end;
+$fn$;
+
+revoke all on function identity_private.unique_hnu_email(text, uuid),
+  identity_private.session_fenced_ok(uuid, timestamptz),
+  identity_private.resolved_hnu_email(uuid),
+  identity_private.is_verified_account(uuid),
+  identity_private.resolved_student_id(uuid)
+  from public, anon, authenticated, service_role;
+
+-- =============================================================================
+-- 3. Central verification gate & server-only provisioning / login / recovery RPCs
+-- =============================================================================
+
+create or replace function public.hnu_verified_user()
+returns boolean language sql stable security definer set search_path = '' as $fn$
+  select identity_private.is_verified_account(auth.uid());
+$fn$;
+
+-- Authorizes either a verified Platform Admin (global or org-scoped) OR an active
+-- verified Organization Head (strictly scoped to their active organization).
+create function public.can_authorize_account_provisioning_v1(
+  p_actor_user_id uuid,
+  p_organization_id uuid default null
+)
+returns boolean language plpgsql stable security definer set search_path = '' as $fn$
+begin
+  if p_actor_user_id is null or not identity_private.is_verified_account(p_actor_user_id) then
+    return false;
+  end if;
+
+  if exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id) then
+    return p_organization_id is null
+      or exists (select 1 from public.organizations o where o.id = p_organization_id and o.active);
+  end if;
+
+  if p_organization_id is null then
+    return false;
+  end if;
+
+  return exists (
+    select 1
+      from public.organization_memberships m
+      join public.organizations o on o.id = m.organization_id
+     where m.organization_id = p_organization_id
+       and m.user_id = p_actor_user_id
+       and m.role = 'leader'
+       and m.active
+       and o.active
+  );
+end;
+$fn$;
+
+-- Server-only registration called immediately after GoTrue POST /auth/v1/admin/users.
+-- Enforces provisioning authority, masterlist existence, immutable display_name=full_name
+-- for students, atomic profiles binding, and initial password hash digest recording.
+create function public.service_register_provisioned_account_v1(
+  p_user_id uuid,
+  p_account_kind text,
+  p_login_identifier text,
+  p_display_name text,
+  p_student_id text,
+  p_actor_user_id uuid,
+  p_organization_id uuid default null
+)
+returns jsonb language plpgsql security definer set search_path = '' as $fn$
+declare
+  v_norm_id text := lower(btrim(coalesce(p_login_identifier, '')));
+  v_display text := btrim(coalesce(p_display_name, ''));
+  v_digest text;
+  v_auth_email text;
+  v_confirmed timestamptz;
+  v_student_name text;
+begin
+  if not public.can_authorize_account_provisioning_v1(p_actor_user_id, p_organization_id) then
+    raise exception 'Provisioning not authorized' using errcode = '42501';
+  end if;
+
+  if p_user_id is null
+     or p_account_kind not in ('student', 'non_student_officer')
+     or v_norm_id !~ '^[a-z0-9][a-z0-9._-]{0,63}$' then
+    raise exception 'Invalid provisioned account parameters' using errcode = '22023';
+  end if;
+
+  select encode(extensions.digest(u.encrypted_password, 'sha256'), 'hex'),
+         lower(btrim(coalesce(u.email, ''))),
+         u.email_confirmed_at
+    into v_digest, v_auth_email, v_confirmed
+    from auth.users u
+   where u.id = p_user_id
+     and u.deleted_at is null
+   for update;
+
+  if v_digest is null or v_confirmed is null then
+    raise exception 'Auth user must exist with confirmed email and password' using errcode = '22023';
+  end if;
+
+  if v_auth_email <> v_norm_id || '@id.hnudash.invalid'
+     and membership_private.valid_email(v_auth_email) is null then
+    raise exception 'Auth email does not match provisioned account policy' using errcode = '22023';
+  end if;
+
+  if p_account_kind = 'student' then
+    if p_student_id is null or lower(btrim(p_student_id)) <> v_norm_id then
+      raise exception 'Student login identifier must match canonical student_id' using errcode = '22023';
+    end if;
+    select btrim(s.full_name) into v_student_name
+      from public.students s
+     where s.student_id = btrim(p_student_id)
+       and s.active
+     for share;
+    if v_student_name is null then
+      raise exception 'Active masterlist student record required' using errcode = '22023';
+    end if;
+    v_display := v_student_name;
+
+    if exists (
+      select 1 from public.profiles p
+       where p.student_id = btrim(p_student_id) and p.user_id <> p_user_id
+    ) then
+      raise exception 'Student already bound to another account' using errcode = '23505';
+    end if;
+
+    insert into public.profiles(user_id, student_id)
+    values (p_user_id, btrim(p_student_id))
+    on conflict (user_id) do update
+      set student_id = excluded.student_id
+     where public.profiles.student_id is null
+        or public.profiles.student_id = excluded.student_id;
+    if not found then
+      raise exception 'Account profile bound to a different student' using errcode = '23505';
+    end if;
+  else
+    if p_student_id is not null then
+      raise exception 'Non-student officer cannot bind a student_id' using errcode = '22023';
+    end if;
+    if length(v_display) not between 1 and 160 then
+      raise exception 'Display name required' using errcode = '22023';
+    end if;
+  end if;
+
+  insert into identity_private.account_security(
+    user_id, account_kind, login_identifier, display_name,
+    must_change_password, initial_pw_hash_digest,
+    provisioned_by, provisioned_org_id
+  ) values (
+    p_user_id, p_account_kind, v_norm_id, v_display,
+    true, v_digest,
+    p_actor_user_id, p_organization_id
+  );
+
+  insert into identity_private.account_lifecycle_audit(
+    event_type, target_user_id, actor_user_id, organization_id
+  ) values (
+    'provisioned', p_user_id, p_actor_user_id, p_organization_id
+  );
+
+  return jsonb_build_object(
+    'registered', true,
+    'user_id', p_user_id,
+    'account_kind', p_account_kind,
+    'login_identifier', v_norm_id,
+    'display_name', v_display,
+    'must_change_password', true
+  );
+end;
+$fn$;
+
+-- Server-only Student ID / officer login_identifier -> current auth.users.email resolver.
+-- Never granted to anon or authenticated; callers must return generic credential errors.
+create function public.service_resolve_login_email_v1(p_identifier text)
+returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  v_norm text := lower(btrim(coalesce(p_identifier, '')));
+  v_row record;
+begin
+  if v_norm = '' or v_norm !~ '^[a-z0-9][a-z0-9._-]{0,63}$' then
+    return null;
+  end if;
+
+  select u.id as user_id,
+         u.email as auth_email,
+         s.account_kind,
+         s.must_change_password,
+         exists (
+           select 1 from identity_private.institutional_identities ii where ii.user_id = u.id
+         ) as hnu_linked
+    into v_row
+    from identity_private.account_security s
+    join auth.users u on u.id = s.user_id
+   where s.login_identifier = v_norm
+     and u.email_confirmed_at is not null
+     and u.deleted_at is null
+     and (u.banned_until is null or u.banned_until <= now());
+
+  if not found then
+    return null;
+  end if;
+
+  return jsonb_build_object(
+    'user_id', v_row.user_id,
+    'auth_email', v_row.auth_email,
+    'account_kind', v_row.account_kind,
+    'must_change_password', v_row.must_change_password,
+    'hnu_linked', v_row.hnu_linked
+  );
+end;
+$fn$;
+
+-- Server-only assisted recovery finalizer called immediately AFTER GoTrue Admin API
+-- updates the target account to a single-use CSPRNG temporary password.
+-- Revokes all active sessions, fences prior JWTs, and forces mandatory password replacement.
+create function public.service_initiate_assisted_recovery_v1(
+  p_target_user_id uuid,
+  p_actor_user_id uuid,
+  p_organization_id uuid default null
+)
+returns jsonb language plpgsql security definer set search_path = '' as $fn$
+declare
+  v_acc identity_private.account_security%rowtype;
+  v_new_digest text;
+  v_revoked integer := 0;
+  v_fence timestamptz := clock_timestamp();
+begin
+  if not public.can_authorize_account_provisioning_v1(p_actor_user_id, p_organization_id) then
+    raise exception 'Assisted recovery not authorized' using errcode = '42501';
+  end if;
+  if p_target_user_id is null then
+    raise exception 'Target user required' using errcode = '22023';
+  end if;
+
+  select * into v_acc
+    from identity_private.account_security s
+   where s.user_id = p_target_user_id
+   for update;
+  if not found then
+    raise exception 'Target provisioned account not found' using errcode = '22023';
+  end if;
+
+  -- Scoped organization heads may only recover accounts provisioned in or active in their org.
+  if not exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id)
+     and v_acc.provisioned_org_id is distinct from p_organization_id
+     and not exists (
+       select 1 from public.organization_memberships m
+        where m.organization_id = p_organization_id and m.user_id = p_target_user_id and m.active
+     ) then
+    raise exception 'Assisted recovery outside organization scope' using errcode = '42501';
+  end if;
+
+  select encode(extensions.digest(u.encrypted_password, 'sha256'), 'hex')
+    into v_new_digest
+    from auth.users u
+   where u.id = p_target_user_id and u.deleted_at is null
+   for update;
+
+  if v_new_digest is null or v_new_digest = v_acc.initial_pw_hash_digest then
+    raise exception 'Temporary password must be replaced in Auth before initiating assisted recovery'
+      using errcode = '22023';
+  end if;
+
+  delete from auth.refresh_tokens where user_id = p_target_user_id::text;
+  with removed as (
+    delete from auth.sessions where user_id = p_target_user_id returning id
+  ) select count(*) into v_revoked from removed;
+
+  update identity_private.account_security
+     set must_change_password = true,
+         initial_pw_hash_digest = v_new_digest,
+         password_changed_at = null,
+         session_valid_after = v_fence,
+         updated_at = v_fence
+   where user_id = p_target_user_id;
+
+  insert into identity_private.account_lifecycle_audit(
+    event_type, target_user_id, actor_user_id, organization_id, occurred_at
+  ) values (
+    'assisted_recovery', p_target_user_id, p_actor_user_id, p_organization_id, v_fence
+  );
+
+  return jsonb_build_object(
+    'recovered', true,
+    'target_user_id', p_target_user_id,
+    'revoked_sessions', v_revoked,
+    'must_change_password', true,
+    'session_valid_after', v_fence
+  );
+end;
+$fn$;
+
+revoke all on function public.can_authorize_account_provisioning_v1(uuid, uuid),
+  public.service_register_provisioned_account_v1(uuid, text, text, text, text, uuid, uuid),
+  public.service_resolve_login_email_v1(text),
+  public.service_initiate_assisted_recovery_v1(uuid, uuid, uuid)
+  from public, anon, authenticated;
+grant execute on function public.can_authorize_account_provisioning_v1(uuid, uuid),
+  public.service_register_provisioned_account_v1(uuid, text, text, text, text, uuid, uuid),
+  public.service_resolve_login_email_v1(text),
+  public.service_initiate_assisted_recovery_v1(uuid, uuid, uuid)
+  to service_role;
+
+-- =============================================================================
+-- 4. Authenticated onboarding, linking, unlinking, and recovery-fencing RPCs
+-- =============================================================================
+
+-- Confirms GoTrue replaced the initial/temporary password hash before clearing must_change_password.
+create function public.confirm_password_rotated_v1()
+returns jsonb language plpgsql security definer set search_path = '' as $fn$
+declare
+  uid uuid := auth.uid();
+  v_acc identity_private.account_security%rowtype;
+  v_cur_digest text;
+  v_ts timestamptz := clock_timestamp();
+  v_linked boolean;
+begin
+  if uid is null then
+    raise exception 'Not authenticated' using errcode = '42501';
+  end if;
+
+  select * into v_acc
+    from identity_private.account_security s
+   where s.user_id = uid
+   for update;
+  if not found then
+    raise exception 'Account security record not found' using errcode = '42501';
+  end if;
+
+  if not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
+    raise exception 'Session expired or revoked' using errcode = '42501';
+  end if;
+
+  select encode(extensions.digest(u.encrypted_password, 'sha256'), 'hex')
+    into v_cur_digest
+    from auth.users u
+   where u.id = uid
+     and u.email_confirmed_at is not null
+     and u.deleted_at is null
+     and (u.banned_until is null or u.banned_until <= v_ts);
+
+  if v_cur_digest is null or v_cur_digest = v_acc.initial_pw_hash_digest then
+    raise exception 'Initial password must be changed before continuing' using errcode = '42501';
+  end if;
+
+  update identity_private.account_security
+     set must_change_password = false,
+         initial_pw_hash_digest = v_cur_digest,
+         password_changed_at = v_ts,
+         updated_at = v_ts
+   where user_id = uid;
+
+  insert into identity_private.account_lifecycle_audit(
+    event_type, target_user_id, actor_user_id, occurred_at
+  ) values (
+    'password_rotated', uid, uid, v_ts
+  );
+
+  v_linked := identity_private.resolved_hnu_email(uid) is not null;
+
+  return jsonb_build_object(
+    'rotated', true,
+    'user_id', uid,
+    'requires_hnu_google_link', (v_acc.account_kind = 'student' and not v_linked)
+  );
+end;
+$fn$;
+
+-- Synchronizes the caller's newly linked Google identity into institutional_identities.
+-- Enforces password rotation completed first, exact @hnu.edu.ph domain, email_verified=true,
+-- and global cross-account uniqueness.
+create function public.sync_hnu_identity_link()
+returns jsonb language plpgsql volatile security definer set search_path = ''
+set lock_timeout = '250ms' as $fn$
+declare
+  uid uuid := auth.uid();
+  u auth.users%rowtype;
+  v_acc identity_private.account_security%rowtype;
+  v_has_acc boolean := false;
+  v_gid uuid := null;
+  v_raw_email text := null;
+  v_valid_email text := null;
+  v_verified boolean := false;
+  v_hnu_count integer := 0;
+  v_ts timestamptz := clock_timestamp();
+begin
+  if uid is null then
+    raise exception 'Forbidden' using errcode = '42501';
+  end if;
+
+  select * into u from auth.users
+   where id = uid
+     and email_confirmed_at is not null
+     and is_anonymous is not true
+     and deleted_at is null
+     and (banned_until is null or banned_until <= v_ts)
+   for share nowait;
+  if not found then
+    raise exception 'Forbidden' using errcode = '42501';
+  end if;
+
+  select * into v_acc from identity_private.account_security s where s.user_id = uid;
+  v_has_acc := found;
+  if v_has_acc then
+    if v_acc.must_change_password then
+      raise exception 'Complete mandatory password change before linking HNU Google identity'
+        using errcode = '42501';
+    end if;
+    if not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
+      raise exception 'Session expired or revoked' using errcode = '42501';
+    end if;
+  end if;
+
+  select count(*) into v_hnu_count
+    from auth.identities i
+   where i.user_id = uid
+     and i.provider = 'google'
+     and i.identity_data->>'email_verified' = 'true'
+     and lower(coalesce(i.email, i.identity_data->>'email', '')) ~ '^[^@[:space:]]+@hnu[.]edu[.]ph$';
+
+  if v_hnu_count > 1 then
+    delete from identity_private.institutional_identities where user_id = uid;
+    return jsonb_build_object('status', 'conflict');
+  end if;
+
+  select i.id,
+         coalesce(i.email, i.identity_data->>'email'),
+         (i.identity_data->>'email_verified' = 'true')
+    into v_gid, v_raw_email, v_verified
+    from auth.identities i
+   where i.user_id = uid
+     and i.provider = 'google'
+   order by i.created_at desc, i.id desc
+   limit 1;
+
+  if v_gid is null then
+    delete from identity_private.institutional_identities where user_id = uid;
+    return jsonb_build_object('status', 'not_linked');
+  end if;
+
+  v_valid_email := membership_private.valid_email(v_raw_email);
+  if v_valid_email is null or lower(coalesce(v_raw_email, '')) !~ '^[^@[:space:]]+@hnu[.]edu[.]ph$' then
+    return jsonb_build_object(
+      'status', 'non_hnu_google',
+      'google_identity_id', v_gid
+    );
+  end if;
+
+  if not coalesce(v_verified, false) then
+    return jsonb_build_object(
+      'status', 'unverified_google_email',
+      'google_identity_id', v_gid
+    );
+  end if;
+
+  if not identity_private.unique_hnu_email(v_valid_email, uid) then
+    return jsonb_build_object(
+      'status', 'conflict',
+      'google_identity_id', v_gid
+    );
+  end if;
+
+  begin
+    insert into identity_private.institutional_identities(user_id, hnu_email, google_identity_id, linked_at)
+    values (uid, v_valid_email, v_gid, v_ts)
+    on conflict (user_id) do update
+      set hnu_email = excluded.hnu_email,
+          google_identity_id = excluded.google_identity_id,
+          linked_at = case
+            when identity_private.institutional_identities.hnu_email = excluded.hnu_email
+             and identity_private.institutional_identities.google_identity_id = excluded.google_identity_id
+            then identity_private.institutional_identities.linked_at
+            else excluded.linked_at
+          end;
+  exception when unique_violation then
+    return jsonb_build_object('status', 'conflict', 'google_identity_id', v_gid);
+  end;
+
+  if not identity_private.unique_hnu_email(v_valid_email, uid) then
+    delete from identity_private.institutional_identities where user_id = uid;
+    return jsonb_build_object('status', 'conflict', 'google_identity_id', v_gid);
+  end if;
+
+  insert into identity_private.account_lifecycle_audit(
+    event_type, target_user_id, actor_user_id, occurred_at
+  ) values (
+    'hnu_linked', uid, uid, v_ts
+  );
+
+  return jsonb_build_object(
+    'status', 'linked',
+    'hnu_email', v_valid_email,
+    'google_identity_id', v_gid,
+    'onboarding_complete', identity_private.is_verified_account(uid)
+  );
+exception when lock_not_available then
+  return jsonb_build_object('status', 'busy');
+end;
+$fn$;
+
+-- Precondition check before unlinking Google: requires another valid auth method (email/password).
+create function public.can_unlink_hnu_identity()
+returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  uid uuid := auth.uid();
+  u auth.users%rowtype;
+  v_acc identity_private.account_security%rowtype;
+  v_has_acc boolean := false;
+  v_gid uuid;
+  v_has_pw boolean := false;
+begin
+  if uid is null then
+    return jsonb_build_object('allowed', false, 'reason', 'unauthenticated');
+  end if;
+
+  select * into u from auth.users
+   where id = uid
+     and email_confirmed_at is not null
+     and is_anonymous is not true
+     and deleted_at is null
+     and (banned_until is null or banned_until <= now());
+  if not found then
+    return jsonb_build_object('allowed', false, 'reason', 'unverified_account');
+  end if;
+
+  select * into v_acc from identity_private.account_security s where s.user_id = uid;
+  v_has_acc := found;
+  if v_has_acc and not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
+    return jsonb_build_object('allowed', false, 'reason', 'session_fenced');
+  end if;
+
+  select i.id into v_gid
+    from auth.identities i
+   where i.user_id = uid and i.provider = 'google'
+   order by i.created_at desc, i.id desc
+   limit 1;
+  if v_gid is null then
+    return jsonb_build_object('allowed', false, 'reason', 'not_linked');
+  end if;
+
+  select exists (
+    select 1 from auth.identities i
+     where i.user_id = uid
+       and i.provider = 'email'
+       and coalesce(u.encrypted_password, '') <> ''
+  ) into v_has_pw;
+
+  if not v_has_pw then
+    return jsonb_build_object('allowed', false, 'reason', 'last_auth_method');
+  end if;
+
+  return jsonb_build_object(
+    'allowed', true,
+    'reason', 'ok',
+    'google_identity_id', v_gid,
+    'fallback_email', case when v_has_acc then v_acc.login_identifier || '@id.hnudash.invalid' else null end,
+    'will_gate_student_access', (v_has_acc and v_acc.account_kind = 'student')
+  );
+end;
+$fn$;
+
+-- Finalizes Google unlink after DELETE /auth/v1/user/identities/{id} and email reversion.
+create function public.finalize_hnu_unlink()
+returns jsonb language plpgsql security definer set search_path = '' as $fn$
+declare
+  uid uuid := auth.uid();
+  v_acc identity_private.account_security%rowtype;
+  v_has_acc boolean := false;
+  v_ts timestamptz := clock_timestamp();
+begin
+  if uid is null then
+    raise exception 'Forbidden' using errcode = '42501';
+  end if;
+
+  select * into v_acc from identity_private.account_security s where s.user_id = uid for update;
+  v_has_acc := found;
+  if v_has_acc and not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
+    raise exception 'Session expired or revoked' using errcode = '42501';
+  end if;
+
+  if exists (select 1 from auth.identities i where i.user_id = uid and i.provider = 'google') then
+    raise exception 'Google identity still attached in Auth' using errcode = '22023';
+  end if;
+
+  delete from identity_private.institutional_identities where user_id = uid;
+
+  insert into identity_private.account_lifecycle_audit(
+    event_type, target_user_id, actor_user_id, occurred_at
+  ) values (
+    'hnu_unlinked', uid, uid, v_ts
+  );
+
+  return jsonb_build_object(
+    'unlinked', true,
+    'user_id', uid,
+    'onboarding_complete', identity_private.is_verified_account(uid)
+  );
+end;
+$fn$;
+
+-- Revokes all other active sessions and fences prior JWTs after self-service password recovery.
+create function public.fence_sessions_after_recovery_v1()
+returns jsonb language plpgsql security definer set search_path = '' as $fn$
+declare
+  uid uuid := auth.uid();
+  v_sid_text text := nullif(btrim(coalesce(auth.jwt()->>'session_id', '')), '');
+  v_sid uuid;
+  v_cur_created timestamptz;
+  v_cur_digest text;
+  v_revoked integer := 0;
+  v_ts timestamptz := clock_timestamp();
+begin
+  if uid is null or v_sid_text is null then
+    raise exception 'Active recovery session required' using errcode = '42501';
+  end if;
+  begin
+    v_sid := v_sid_text::uuid;
+  exception when invalid_text_representation then
+    raise exception 'Active recovery session required' using errcode = '42501';
+  end;
+
+  select s.created_at into v_cur_created
+    from auth.sessions s
+   where s.id = v_sid
+     and s.user_id = uid
+     and (s.not_after is null or s.not_after > v_ts);
+  if v_cur_created is null then
+    raise exception 'Active recovery session not found' using errcode = '42501';
+  end if;
+
+  delete from auth.refresh_tokens
+   where user_id = uid::text
+     and session_id is distinct from v_sid;
+
+  with removed as (
+    delete from auth.sessions
+     where user_id = uid and id <> v_sid
+     returning id
+  ) select count(*) into v_revoked from removed;
+
+  select encode(extensions.digest(u.encrypted_password, 'sha256'), 'hex')
+    into v_cur_digest
+    from auth.users u
+   where u.id = uid;
+
+  update identity_private.account_security
+     set session_valid_after = greatest(coalesce(session_valid_after, '-infinity'::timestamptz), v_cur_created),
+         must_change_password = case
+           when v_cur_digest is not null and v_cur_digest <> initial_pw_hash_digest then false
+           else must_change_password
+         end,
+         initial_pw_hash_digest = coalesce(v_cur_digest, initial_pw_hash_digest),
+         password_changed_at = case
+           when v_cur_digest is not null and v_cur_digest <> initial_pw_hash_digest then v_ts
+           else password_changed_at
+         end,
+         updated_at = v_ts
+   where user_id = uid;
+
+  insert into identity_private.account_lifecycle_audit(
+    event_type, target_user_id, actor_user_id, occurred_at
+  ) values (
+    'recovery_fenced', uid, uid, v_ts
+  );
+
+  return jsonb_build_object(
+    'fenced', true,
+    'revoked_other_sessions', v_revoked,
+    'session_valid_after', v_cur_created
+  );
+end;
+$fn$;
+
+revoke all on function public.confirm_password_rotated_v1(),
+  public.sync_hnu_identity_link(),
+  public.can_unlink_hnu_identity(),
+  public.finalize_hnu_unlink(),
+  public.fence_sessions_after_recovery_v1()
+  from public, anon, authenticated, service_role;
+grant execute on function public.confirm_password_rotated_v1(),
+  public.sync_hnu_identity_link(),
+  public.can_unlink_hnu_identity(),
+  public.finalize_hnu_unlink(),
+  public.fence_sessions_after_recovery_v1()
+  to authenticated;
+
+-- =============================================================================
+-- 5. Identity projection RPCs (preserving exact 5-key Mobile/Web contract)
+-- =============================================================================
+
+-- Provisioned accounts cannot self-claim via legacy onboard_student_identity().
+create or replace function public.onboard_student_identity()
+returns jsonb language plpgsql security definer set search_path = ''
+set lock_timeout = '250ms' as $fn$
+declare
+  uid uuid := auth.uid();
+  n text;
+  sid text;
+  prior_sid text;
+  has_profile boolean;
+begin
+  if uid is null then return jsonb_build_object('status', 'not_linked'); end if;
+  if exists (select 1 from identity_private.account_security s where s.user_id = uid) then
+    return jsonb_build_object('status', 'not_linked');
+  end if;
+  if current_setting('transaction_isolation') <> 'read committed' then
+    return jsonb_build_object('status', 'not_linked');
+  end if;
+  begin
+    perform 1 from auth.users u where u.id = uid and u.email_confirmed_at is not null for share nowait;
+    if not found then return jsonb_build_object('status', 'not_linked'); end if;
+    select membership_private.valid_email(u.email) into n
+      from auth.users u where u.id = uid and u.email_confirmed_at is not null;
+    if n is null or not identity_private.unique_auth_email(n, uid) then
+      return jsonb_build_object('status', 'not_linked');
+    end if;
+    select s.student_id into sid from public.students s
+     where s.institutional_email = n and s.active for update nowait;
+    if sid is null then return jsonb_build_object('status', 'not_linked'); end if;
+    select p.student_id into prior_sid from public.profiles p
+     where p.user_id = uid for update nowait;
+    has_profile := found;
+    if (prior_sid is not null and prior_sid <> sid)
+       or exists (select 1 from public.profiles p where p.student_id = sid and p.user_id <> uid) then
+      return jsonb_build_object('status', 'not_linked');
+    end if;
+    if not has_profile then
+      insert into public.profiles(user_id, student_id) values (uid, sid);
+    elsif prior_sid is null then
+      update public.profiles p set student_id = sid
+       where p.user_id = uid and p.student_id is null;
+      if not found then raise exception 'Stale profile' using errcode = 'PZ002'; end if;
+    end if;
+    if not identity_private.unique_auth_email(n, uid) or not exists (
+      select 1 from public.students s join public.profiles p on p.student_id = s.student_id
+       where s.student_id = sid and s.institutional_email = n and s.active and p.user_id = uid
+    ) then
+      raise exception 'Stale identity' using errcode = 'PZ002';
+    end if;
+    return jsonb_build_object('status', 'linked');
+  exception when unique_violation or lock_not_available or sqlstate 'PZ002' then
+    return jsonb_build_object('status', 'not_linked');
+  end;
+end;
+$fn$;
+
+-- Exact 5-key Flutter/Web contract: {user_id, verified_email, student, organization_roles, platform_admin}.
+create or replace function public.my_account_identity()
+returns jsonb language plpgsql security definer set search_path = '' as $fn$
+declare
+  uid uuid := auth.uid();
+  v_has_acc boolean := false;
+  v_email text := null;
+  v_sid text := null;
+  linked jsonb := null;
+  roles jsonb := '[]'::jsonb;
+  is_admin boolean := false;
+begin
+  if uid is null then
+    return jsonb_build_object('user_id', null, 'verified_email', null,
+      'student', null, 'organization_roles', '[]'::jsonb, 'platform_admin', false);
+  end if;
+
+  select exists (select 1 from identity_private.account_security s where s.user_id = uid)
+    into v_has_acc;
+
+  if v_has_acc then
+    v_email := identity_private.resolved_hnu_email(uid);
+    if public.hnu_verified_user() then
+      is_admin := public.is_platform_admin();
+      select coalesce(jsonb_agg(jsonb_build_object('organization_id', m.organization_id,
+          'role', m.role) order by m.organization_id), '[]'::jsonb)
+        into roles
+        from public.organization_memberships m
+        join public.organizations o on o.id = m.organization_id
+       where m.user_id = uid and m.active and o.active;
+
+      v_sid := identity_private.resolved_student_id(uid);
+      if v_sid is not null then
+        select jsonb_build_object('student_id', s.student_id, 'full_name', s.full_name,
+          'program_code', s.program_code, 'year_level', s.year_level)
+          into linked
+          from public.students s
+         where s.student_id = v_sid and s.active;
+      end if;
+    end if;
+    return jsonb_build_object('user_id', uid, 'verified_email', v_email,
+      'student', linked, 'organization_roles', roles, 'platform_admin', is_admin);
+  end if;
+
+  -- Legacy pre-migration projection path.
+  select membership_private.valid_email(u.email) into v_email
+    from auth.users u where u.id = uid and u.email_confirmed_at is not null;
+  if v_email is null then
+    return jsonb_build_object('user_id', uid, 'verified_email', null,
+      'student', null, 'organization_roles', '[]'::jsonb, 'platform_admin', false);
+  end if;
+
+  is_admin := public.is_platform_admin();
+  if public.hnu_verified_user() then
+    select coalesce(jsonb_agg(jsonb_build_object('organization_id', m.organization_id,
+        'role', m.role) order by m.organization_id), '[]'::jsonb)
+      into roles
+      from public.organization_memberships m
+      join public.organizations o on o.id = m.organization_id
+     where m.user_id = uid and m.active and o.active;
+  end if;
+  if identity_private.unique_auth_email(v_email, uid) then
+    select jsonb_build_object('student_id', s.student_id, 'full_name', s.full_name,
+      'program_code', s.program_code, 'year_level', s.year_level)
+      into linked
+      from public.profiles p join public.students s on s.student_id = p.student_id
+     where p.user_id = uid and s.active and s.institutional_email = v_email;
+    if not identity_private.unique_auth_email(v_email, uid) then linked := null; end if;
+  end if;
+  return jsonb_build_object('user_id', uid, 'verified_email', v_email,
+    'student', linked, 'organization_roles', roles, 'platform_admin', is_admin);
+end;
+$fn$;
+
+-- Full onboarding & account status contract for Web and Mobile shells.
+create function public.my_dash_account_v1()
+returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  uid uuid := auth.uid();
+  u auth.users%rowtype;
+  v_acc identity_private.account_security%rowtype;
+  v_has_acc boolean := false;
+  v_hnu_email text := null;
+  v_ready boolean := false;
+  v_can_unlink boolean := false;
+  v_sid text := null;
+  v_student jsonb := null;
+  v_roles jsonb := '[]'::jsonb;
+  v_admin boolean := false;
+begin
+  if uid is null then return null; end if;
+
+  select * into u from auth.users
+   where id = uid
+     and email_confirmed_at is not null
+     and is_anonymous is not true
+     and deleted_at is null
+     and (banned_until is null or banned_until <= now());
+  if not found then return null; end if;
+
+  select * into v_acc from identity_private.account_security s where s.user_id = uid;
+  v_has_acc := found;
+  if v_has_acc and not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
+    return null;
+  end if;
+
+  v_hnu_email := identity_private.resolved_hnu_email(uid);
+  v_ready := public.hnu_verified_user();
+  v_can_unlink := coalesce((public.can_unlink_hnu_identity()->>'allowed')::boolean, false);
+
+  if v_ready then
+    v_admin := public.is_platform_admin();
+    select coalesce(jsonb_agg(jsonb_build_object('organization_id', m.organization_id,
+        'role', m.role) order by m.organization_id), '[]'::jsonb)
+      into v_roles
+      from public.organization_memberships m
+      join public.organizations o on o.id = m.organization_id
+     where m.user_id = uid and m.active and o.active;
+
+    v_sid := identity_private.resolved_student_id(uid);
+    if v_sid is not null then
+      select jsonb_build_object('student_id', s.student_id, 'full_name', s.full_name,
+        'program_code', s.program_code, 'year_level', s.year_level)
+        into v_student
+        from public.students s
+       where s.student_id = v_sid and s.active;
+    end if;
+  end if;
+
+  return jsonb_build_object(
+    'user_id', uid,
+    'account_kind', case when v_has_acc then v_acc.account_kind else 'legacy' end,
+    'login_identifier', case when v_has_acc then v_acc.login_identifier else null end,
+    'display_name', case
+      when v_has_acc then v_acc.display_name
+      when v_student is not null then v_student->>'full_name'
+      else null
+    end,
+    'must_change_password', case when v_has_acc then v_acc.must_change_password else false end,
+    'hnu_google_required', (v_has_acc and v_acc.account_kind = 'student'),
+    'hnu_linked', (v_hnu_email is not null),
+    'verified_hnu_email', v_hnu_email,
+    'onboarding_complete', v_ready,
+    'can_unlink_hnu', v_can_unlink,
+    'student', v_student,
+    'organization_roles', v_roles,
+    'platform_admin', v_admin
+  );
+end;
+$fn$;
+
+revoke all on function public.my_dash_account_v1() from public, anon, authenticated, service_role;
+grant execute on function public.my_dash_account_v1() to authenticated;
+
+-- =============================================================================
+-- 6. Decouple legacy operational & attendance functions from inline @hnu.edu.ph
+--    and students.institutional_email assumptions
+-- =============================================================================
+
+create or replace function public.assign_event_staff(eid uuid, staff_uid uuid)
+returns uuid language plpgsql security definer set search_path = ''
+as $fn$
+declare
+  ev public.events%rowtype;
+  assigned_id uuid;
+begin
+  select * into ev from public.events e where e.id = eid for update;
+  if not found or not public.can_manage_org(ev.organization_id) then
+    raise exception 'Event assignment not permitted in this organization'
+      using errcode = '42501';
+  end if;
+  if ev.policy_version <> 1 then
+    raise exception 'Legacy operation unavailable for successor events' using errcode = '55000';
+  end if;
+  if ev.state not in ('DRAFT', 'OPEN') then
+    raise exception 'Staff assignment closed for this event state'
+      using errcode = '55000';
+  end if;
+  if not exists (
+    select 1 from public.organizations o
+    where o.id = ev.organization_id and o.active
+  ) then
+    raise exception 'Organization is inactive' using errcode = '55000';
+  end if;
+  perform 1
+    from public.organization_memberships m
+    join auth.users u on u.id = m.user_id
+   where m.organization_id = ev.organization_id
+     and m.user_id = staff_uid and m.role = 'staff' and m.active
+     and identity_private.is_verified_account(m.user_id)
+   for share of m;
+  if not found then
+    raise exception 'Target account is not an active verified organization Staff member'
+      using errcode = '22023';
+  end if;
+
+  insert into public.event_staff(event_id, staff_user_id, assigned_by)
+    values (eid, staff_uid, auth.uid())
+    returning id into assigned_id;
+  return assigned_id;
+end;
+$fn$;
+
+create or replace function public.lock_event_finalization_manager(org_id uuid)
+returns boolean language plpgsql security definer set search_path = ''
+as $fn$
+declare
+  actor uuid := auth.uid();
+begin
+  perform 1 from auth.users u
+    where u.id = actor and identity_private.is_verified_account(actor)
+    for share;
+  if not found then return false; end if;
+  perform 1 from public.platform_admins a where a.user_id = actor for share;
+  if found then return true; end if;
+  perform 1 from public.organization_memberships m
+    join public.organizations o on o.id = m.organization_id
+    where m.organization_id = org_id and m.user_id = actor
+      and m.role = 'leader' and m.active and o.active
+    for share of m, o;
+  return found;
+end;
+$fn$;
+
+create or replace function public.lock_offline_staff(
+  p_event_id uuid, p_org_id uuid, p_assignment_id uuid
+)
+returns uuid language plpgsql security definer set search_path = ''
+as $fn$
+declare
+  actor uuid := auth.uid();
+  assignment uuid;
+begin
+  perform 1 from auth.users u
+    where u.id = actor and identity_private.is_verified_account(actor)
+    for share;
+  if not found then
+    raise exception 'Offline evidence not permitted' using errcode = '42501';
+  end if;
+  select a.id into assignment from public.event_staff a
+    join public.organizations o on o.id = p_org_id
+    join public.organization_memberships m
+      on m.organization_id = o.id and m.user_id = a.staff_user_id
+    where a.event_id = p_event_id and a.staff_user_id = actor
+      and (p_assignment_id is null or a.id = p_assignment_id)
+      and a.revoked_at is null and o.active and m.active and m.role = 'staff'
+    for share of a, o, m;
+  if not found then
+    raise exception 'Offline evidence not permitted' using errcode = '42501';
+  end if;
+  return assignment;
+end;
+$fn$;
+
+create or replace function offline_b1_private.lock_head(org_id uuid)
+returns boolean language plpgsql security definer set search_path = ''
+as $fn$
+declare actor uuid := auth.uid();
+begin
+  perform 1 from auth.users u
+    where u.id = actor and identity_private.is_verified_account(actor)
+    for share;
+  if not found then return false; end if;
+  perform 1 from public.organization_memberships m
+    join public.organizations o on o.id = m.organization_id
+    where m.organization_id = org_id and m.user_id = actor
+      and m.role = 'leader' and m.active and o.active
+    for share of m, o;
+  return found;
+end;
+$fn$;
+
+create or replace function offline_b1_private.entry_assignment_counts(ev public.events)
+returns table(active_assignment_count bigint, prepared_assignment_count bigint)
+language sql stable set search_path = '' as $fn$
+  select count(*), count(p.id)
+  from public.event_staff a
+  join public.organizations o on o.id = ev.organization_id and o.active
+  join public.organization_memberships m on m.organization_id = o.id and m.user_id = a.staff_user_id
+    and m.active and m.role = 'staff'
+  join auth.users u on u.id = a.staff_user_id
+    and identity_private.is_verified_account(a.staff_user_id)
+  left join offline_b1_private.preparations p on p.assignment_id = a.id
+  where a.event_id = ev.id and a.revoked_at is null;
+$fn$;
+
+create or replace function public.assign_event_staff_v2(p_event_id uuid, p_staff_user_id uuid)
+returns jsonb language plpgsql security definer set search_path = '' set timezone = 'UTC' as $fn$
+declare ev public.events%rowtype; a public.event_staff%rowtype;
+begin
+  ev := offline_b1_private.entry_manager_event(p_event_id, true);
+  if p_staff_user_id is null then raise exception 'Staff identifier required' using errcode = '22023'; end if;
+  if ev.state not in ('DRAFT', 'OPEN') then
+    raise exception 'Staff assignment closed for this event state' using errcode = '55000';
+  end if;
+  perform 1 from auth.users u
+    where u.id = p_staff_user_id and identity_private.is_verified_account(p_staff_user_id)
+    for share;
+  if not found then
+    raise exception 'Target account is not active verified organization Staff' using errcode = '22023';
+  end if;
+  perform 1 from public.organization_memberships m
+    where m.organization_id = ev.organization_id
+      and m.user_id = p_staff_user_id and m.role = 'staff' and m.active
+    for share;
+  if not found then
+    raise exception 'Target account is not active verified organization Staff' using errcode = '22023';
+  end if;
+  insert into public.event_staff(event_id, staff_user_id, assigned_by)
+    values(ev.id, p_staff_user_id, auth.uid()) returning * into a;
+  return jsonb_build_object('policy_version', 2, 'event_id', ev.id, 'assignment_id', a.id,
+    'staff_user_id', a.staff_user_id, 'assigned_at', a.assigned_at, 'assigned_by', a.assigned_by);
+end;
+$fn$;
+
+create or replace function public.list_assigned_events_v2(p_limit integer default 100, p_offset integer default 0)
+returns jsonb language plpgsql security definer set search_path = '' set timezone = 'UTC' as $fn$
+declare actor uuid := auth.uid(); answer jsonb;
+begin
+  perform offline_b1_private.check_page_v2(p_limit, p_offset);
+  perform 1 from auth.users u
+    where u.id = actor and identity_private.is_verified_account(actor)
+    for share;
+  if not found then raise exception 'Entry not permitted' using errcode = '42501'; end if;
+  with scoped as (
+    select e as ev, a as assignment, e.starts_at, e.id as event_id
+    from public.event_staff a join public.events e on e.id = a.event_id and e.policy_version = 2
+    join offline_b1_private.event_creation_receipts r on r.event_id = e.id
+    join public.organizations o on o.id = e.organization_id and o.active
+    join public.organization_memberships m on m.organization_id = o.id and m.user_id = a.staff_user_id
+      and m.active and m.role = 'staff'
+    where a.staff_user_id = actor and a.revoked_at is null
+  ), page as (
+    select * from scoped s order by s.starts_at desc, s.event_id limit p_limit offset p_offset
+  )
+  select jsonb_build_object('policy_version', 2, 'total', (select count(*) from scoped),
+    'items', (select coalesce(jsonb_agg(offline_b1_private.entry_staff_item(p.ev, p.assignment)
+      order by p.starts_at desc, p.event_id), '[]'::jsonb) from page p)) into answer;
+  return answer;
+end;
+$fn$;
+
+create or replace function membership_private.lock_head(a uuid, o uuid)
+returns bigint language plpgsql volatile set search_path = '' as $fn$
+declare rev bigint;
+begin
+  if o is null or a is null or auth.uid() is distinct from a then
+    raise exception 'Forbidden' using errcode = '42501';
+  end if;
+  perform 1 from auth.users u
+    where u.id = a and identity_private.is_verified_account(a)
+    for share nowait;
+  if not found then raise exception 'Forbidden' using errcode = '42501'; end if;
+  perform 1 from public.organizations org where org.id = o and org.active for share nowait;
+  if not found then raise exception 'Forbidden' using errcode = '42501'; end if;
+  select m.revision into rev from public.organization_memberships m
+   where m.organization_id = o and m.user_id = a and m.role = 'leader' and m.active
+     for share nowait;
+  if rev is null then raise exception 'Forbidden' using errcode = '42501'; end if;
+  return rev;
+end;
+$fn$;
+
+create or replace function public.list_staff_candidates_v1(
+  p_organization_id uuid, p_purpose text,
+  p_event_id uuid default null, p_limit integer default 100, p_offset integer default 0
+)
+returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  head_student text;
+  result jsonb;
+begin
+  perform offline_b1_private.a42_read_committed();
+  if p_organization_id is null or p_purpose is null or p_purpose not in ('event', 'settlement')
+    or (p_purpose = 'event') <> (p_event_id is not null)
+    or p_limit is null or p_limit not between 1 and 100 or p_offset is null or p_offset < 0 then
+    raise exception 'Invalid Staff request' using errcode = '22023';
+  end if;
+
+  if p_purpose = 'event' then
+    if not public.can_manage_org(p_organization_id) or not exists (
+      select 1 from public.events e join public.organizations o on o.id = e.organization_id
+      where e.id = p_event_id and e.organization_id = p_organization_id and o.active
+        and e.state in ('DRAFT', 'OPEN') and (e.policy_version = 1 or
+          (e.policy_version = 2 and exists (select 1 from offline_b1_private.event_creation_receipts r
+            where r.event_id = e.id)))
+    ) then raise exception 'Staff unavailable' using errcode = '42501'; end if;
+  else
+    if not coalesce(offline_b1_private.a44_authority(p_organization_id, auth.uid()) like 'head:%', false) then
+      raise exception 'Staff unavailable' using errcode = '42501';
+    end if;
+    head_student := offline_b1_private.a42_identity(auth.uid());
+  end if;
+
+  select coalesce(jsonb_agg(jsonb_build_object('user_id', page.user_id, 'full_name', page.full_name)
+    order by page.user_id), '[]'::jsonb) into result
+  from (
+    select m.user_id,
+           coalesce(
+             nullif(btrim(s.full_name, E' \t\r\n'), ''),
+             nullif(btrim(acc.display_name, E' \t\r\n'), '')
+           ) as full_name
+    from public.organization_memberships m
+    join auth.users u on u.id = m.user_id
+    left join identity_private.account_security acc on acc.user_id = m.user_id
+    left join public.students s on s.student_id = offline_b1_private.a42_identity(m.user_id)
+    where m.organization_id = p_organization_id and m.active and m.role = 'staff'
+      and case when p_purpose = 'event' then
+        identity_private.is_verified_account(m.user_id)
+        and not exists (select 1 from public.event_staff a where a.event_id = p_event_id
+          and a.staff_user_id = m.user_id and a.revoked_at is null)
+      else m.user_id <> auth.uid() and s.student_id <> head_student end
+    order by m.user_id limit p_limit offset p_offset
+  ) page;
+  return result;
+end;
+$fn$;
+
+create or replace function public.list_organization_people_v1(
+  p_organization_id uuid, p_limit integer default 100, p_offset integer default 0
+) returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
+declare result jsonb;
+begin
+  perform offline_b1_private.a42_read_committed();
+  if p_organization_id is null or p_limit is null or p_limit not between 1 and 100
+    or p_offset is null or p_offset < 0 then
+    raise exception 'Invalid organization read' using errcode = '22023';
+  end if;
+  if not public.hnu_verified_user() or not exists (
+    select from public.organization_memberships m
+    join public.organizations o on o.id = m.organization_id and o.active
+    where m.organization_id = p_organization_id and m.user_id = auth.uid() and m.active
+  ) then
+    raise exception 'Organization unavailable' using errcode = '42501';
+  end if;
+
+  select coalesce(jsonb_agg(jsonb_build_object('role', page.role, 'full_name', page.full_name)
+    order by page.role, page.user_id), '[]'::jsonb)
+  into result
+  from (
+    select m.role, m.user_id,
+           coalesce(
+             nullif(btrim(s.full_name, E' \t\r\n'), ''),
+             nullif(btrim(acc.display_name, E' \t\r\n'), '')
+           ) as full_name
+    from public.organization_memberships m
+    join auth.users u on u.id = m.user_id
+    left join identity_private.account_security acc on acc.user_id = m.user_id
+    left join public.students s on s.student_id = offline_b1_private.a42_identity(m.user_id)
+    where m.organization_id = p_organization_id and m.active
+      and identity_private.is_verified_account(m.user_id)
+    order by m.role, m.user_id limit p_limit offset p_offset
+  ) page;
+  return result;
+end;
+$fn$;
+
+-- Update A4 / A4.2 student identity resolution to remove students.institutional_email dependency
+-- for provisioned students while preserving exact legacy behavior for pre-migration accounts.
+create or replace function offline_b1_private.a4_current_student()
+returns text language sql stable set search_path = '' as $fn$
+  select identity_private.resolved_student_id(auth.uid());
+$fn$;
+
+create or replace function offline_b1_private.a42_identity(p_user uuid)
+returns text language sql stable set search_path = '' as $fn$
+  select identity_private.resolved_student_id(p_user);
+$fn$;
+
+create or replace function offline_b1_private.a42_lock_identity(p_user uuid)
+returns text language plpgsql volatile set search_path = '' as $fn$
+declare
+  v_has_acc boolean := false;
+  v_sid text;
+  n text;
+begin
+  perform 1 from auth.users u where u.id = p_user for share;
+  select exists (select 1 from identity_private.account_security s where s.user_id = p_user)
+    into v_has_acc;
+
+  if v_has_acc then
+    perform 1 from identity_private.account_security s where s.user_id = p_user for share;
+    v_sid := identity_private.resolved_student_id(p_user);
+    if v_sid is null then
+      raise exception 'Dispute unavailable' using errcode = '42501';
+    end if;
+    perform 1 from public.students s where s.student_id = v_sid and s.active for share;
+    if not found then
+      raise exception 'Dispute unavailable' using errcode = '42501';
+    end if;
+    perform 1 from public.profiles p where p.user_id = p_user and p.student_id = v_sid for share;
+    if not found or offline_b1_private.a42_identity(p_user) is distinct from v_sid then
+      raise exception 'Dispute unavailable' using errcode = '42501';
+    end if;
+    return v_sid;
+  end if;
+
+  n := offline_b1_private.a42_verified_email(p_user);
+  select s.student_id into v_sid from public.students s where s.institutional_email = n and s.active for share;
+  if v_sid is null then raise exception 'Dispute unavailable' using errcode = '42501'; end if;
+  perform 1 from public.profiles p where p.user_id = p_user and p.student_id = v_sid for share;
+  if not found or offline_b1_private.a42_identity(p_user) is distinct from v_sid then
+    raise exception 'Dispute unavailable' using errcode = '42501';
+  end if;
+  return v_sid;
+end;
+$fn$;
+
+-- Update A2 obligation candidate resolution so provisioned student officers resolve via
+-- account_security + profiles + active students (without requiring students.institutional_email),
+-- while preserving exact fail-closed resolution for legacy accounts and un-onboarded officers.
+create or replace function offline_b1_private.a2_candidate(ev public.events)
+returns jsonb language plpgsql stable set search_path = '' set timezone = 'UTC' as $fn$
+declare candidate jsonb;
+begin
+  with config as materialized (
+    select a.audience, offline_b1_private.a2_population_json(ev.organization_id) as population
+    from offline_b1_private.a2_events a where a.event_id = ev.id
+  ), member_rows as materialized (
+    select m.user_id, m.role, m.revision
+    from public.organization_memberships m
+    where m.organization_id = ev.organization_id and m.active and m.role in ('leader', 'staff')
+    order by m.user_id limit 10001
+  ), member_identity as materialized (
+    select m.user_id, m.role, m.revision, p.student_id as profile_student_id,
+      membership_private.valid_email(u.email) as email, u.email_confirmed_at,
+      acc.account_kind, acc.login_identifier,
+      identity_private.is_verified_account(m.user_id) as account_verified
+    from member_rows m
+    left join auth.users u on u.id = m.user_id
+    left join public.profiles p on p.user_id = m.user_id
+    left join identity_private.account_security acc on acc.user_id = m.user_id
+    where (select count(*) from member_rows) <= 10000
+  ), auth_counts as materialized (
+    select e.email, count(*) as n
+    from (select distinct i.email from member_identity i where i.email is not null and i.account_kind is null) e
+    join auth.users x on membership_private.normalized(x.email) = e.email
+    group by e.email
+  ), officer_rows as materialized (
+    select m.user_id, m.role, m.revision, m.profile_student_id, m.email,
+      coalesce(sp.student_id, sl.student_id) as student_id,
+      case
+        when m.account_kind = 'student' then
+          case
+            when not m.account_verified then 'unverified'
+            when sp.student_id is null then 'no_active_roster_match'
+            when m.profile_student_id is distinct from sp.student_id then 'unlinked_or_conflicting_profile'
+            else 'resolved'
+          end
+        when m.account_kind = 'non_student_officer' then
+          case
+            when not m.account_verified then 'unverified'
+            else 'no_active_roster_match'
+          end
+        else
+          case
+            when m.email_confirmed_at is null or m.email is null then 'unverified'
+            when coalesce(a.n, 0) <> 1 then 'ambiguous_auth'
+            when sl.student_id is null then 'no_active_roster_match'
+            when m.profile_student_id is distinct from sl.student_id then 'unlinked_or_conflicting_profile'
+            else 'resolved'
+          end
+      end as resolution
+    from member_identity m
+    left join auth_counts a on a.email = m.email
+    left join public.students sp on m.account_kind = 'student'
+      and lower(sp.student_id) = m.login_identifier and sp.active
+    left join public.students sl on m.account_kind is null
+      and sl.institutional_email = m.email and sl.active
+  ), candidates as materialized (
+    select s.student_id, s.full_name as student_name, s.program_code, s.year_level,
+      case when o.user_id is null then 'regular' else 'officer' end as category
+    from public.students s cross join config f
+    left join officer_rows o on o.student_id = s.student_id and o.resolution = 'resolved'
+    where (select count(*) from member_rows) <= 10000 and s.active
+      and not exists(select 1 from officer_rows u where u.resolution <> 'resolved'
+        and (u.student_id = s.student_id or u.profile_student_id = s.student_id))
+      and f.population @> jsonb_build_array(jsonb_build_object('program_code', s.program_code, 'year_level', s.year_level))
+      and case when o.user_id is not null then
+        f.audience->'officer'->>'mode' = 'all_eligible'
+        or (f.audience->'officer'->>'mode' = 'selected' and f.audience->'officer'->'pairs' @>
+          jsonb_build_array(jsonb_build_object('program_code', s.program_code, 'year_level', s.year_level)))
+      else f.audience->'regular'->>'mode' = 'selected' and f.audience->'regular'->'pairs' @>
+          jsonb_build_array(jsonb_build_object('program_code', s.program_code, 'year_level', s.year_level)) end
+    order by s.student_id collate "C" limit 10001
+  ), rules as materialized (
+    select c.id as checkpoint_id, c.label, c.direction, c.sort_order, c.opens_at, c.closes_at,
+      r.regular_required, r.regular_rate_centavos, r.officer_required, r.officer_rate_centavos
+    from public.event_checkpoints c left join offline_b1_private.a2_checkpoint_rules r
+      on r.event_id = c.event_id and r.checkpoint_id = c.id
+    where c.event_id = ev.id order by c.sort_order, c.id limit 65
+  )
+  select jsonb_build_object('event_id', ev.id, 'organization_id', ev.organization_id, 'title', ev.title,
+    'starts_at', ev.starts_at, 'ends_at', ev.ends_at, 'audience', f.audience, 'population', f.population,
+    'active_officer_count', (select count(*) from member_rows),
+    'officers', (select coalesce(jsonb_agg(to_jsonb(o) order by o.user_id), '[]'::jsonb) from officer_rows o),
+    'participants', (select coalesce(jsonb_agg(to_jsonb(c) order by c.student_id collate "C"), '[]'::jsonb) from candidates c),
+    'checkpoints', (select coalesce(jsonb_agg(to_jsonb(c) order by c.sort_order, c.checkpoint_id), '[]'::jsonb) from rules c))
+    || coalesce((select jsonb_build_object('publication_grace', jsonb_build_object(
+      'days', g.grace_days, 'revision', g.revision))
+      from offline_b1_private.a4_event_config g where g.event_id = ev.id), '{}'::jsonb)
+  into candidate from config f;
+  if candidate is null then raise exception 'Obligation contract unavailable' using errcode = '42501'; end if;
+  perform offline_b1_private.a2_years(candidate->'audience', candidate->'population');
+  if (candidate->>'active_officer_count')::bigint > 10000 or jsonb_array_length(candidate->'participants') > 10000
+    or jsonb_array_length(candidate->'checkpoints') > 64 then
+    raise exception 'Obligation setup exceeds synthetic limits' using errcode = '22023';
+  end if;
+  return candidate;
+end;
+$fn$;
+
+-- Update staff invitation helpers so linked verified HNU Google identities work seamlessly.
+create or replace function membership_private.google_target(target uuid, addr text)
+returns boolean language sql volatile set search_path = '' as $fn$
+  select public.hnu_verified_user()
+    and identity_private.resolved_hnu_email(target) = addr
+    and identity_private.unique_hnu_email(addr, target)
+    and exists (
+      select from auth.sessions s
+      join auth.mfa_amr_claims c on c.session_id = s.id and c.authentication_method = 'oauth'
+      join auth.identities i on i.user_id = s.user_id and i.provider = 'google'
+      join auth.users u on u.id = s.user_id
+      where s.id = (auth.jwt()->>'session_id')::uuid and s.user_id = target
+        and u.deleted_at is null and (u.banned_until is null or u.banned_until <= clock_timestamp())
+        and (s.not_after is null or s.not_after > clock_timestamp())
+        and membership_private.valid_email(coalesce(i.email, i.identity_data->>'email')) = addr
+        and i.identity_data->>'email_verified' = 'true'
+        and not exists (select from auth.identities other where other.user_id = target
+                        and other.provider not in ('email', 'google'))
+    );
+$fn$;
+
+create or replace function membership_private.lock_invite_issuer(i membership_private.staff_invitations)
+returns boolean language plpgsql set search_path = '' as $fn$
+begin
+  perform 1 from public.organizations where id = i.organization_id and active for share;
+  if not found then return false; end if;
+  perform 1 from auth.users u
+    where u.id = i.issuer and identity_private.is_verified_account(i.issuer)
+    for share;
+  if not found then return false; end if;
+  if i.head_revision is null then
+    perform 1 from public.platform_admins where user_id = i.issuer for share;
+  else
+    perform 1 from public.organization_memberships where organization_id = i.organization_id
+      and user_id = i.issuer and role = 'leader' and active and revision = i.head_revision for share;
+  end if;
+  return found;
+end;
+$fn$;
+
+create or replace function public.activate_staff_invitations()
+returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '250ms' as $fn$
+declare
+  target uuid := membership_private.require_head();
+  addr text;
+  i membership_private.staff_invitations;
+  m public.organization_memberships;
+  assignments uuid[];
+  problem text;
+  ts timestamptz;
+  activated integer := 0;
+  failed integer := 0;
+  expired integer := 0;
+begin
+  perform 1 from auth.users u where u.id = target for share;
+  addr := identity_private.resolved_hnu_email(target);
+  if addr is null or not membership_private.google_target(target, addr) then
+    raise insufficient_privilege using message = 'Verified Google session required';
+  end if;
+  for i in select * from membership_private.staff_invitations
+    where email = addr and status = 'pending' order by id limit 10 for update
+  loop
+    problem := null;
+    if i.expires_at > clock_timestamp() then
+      if i.issuer = target or not membership_private.lock_invite_events(i.organization_id, i.event_ids) then
+        problem := 'ineligible';
+      elsif not membership_private.lock_invite_issuer(i) then
+        problem := 'authority_lost';
+      else
+        begin
+          insert into public.organization_memberships(organization_id, user_id, role, granted_by)
+            values (i.organization_id, target, 'staff', i.issuer) returning * into m;
+          with created as (
+            insert into public.event_staff(event_id, staff_user_id, assigned_by)
+              select x, target, i.issuer from unnest(i.event_ids) x returning id, event_id
+          ) select coalesce(array_agg(id order by event_id), '{}') into assignments from created;
+          if exists (select from public.event_staff a join public.events e on e.id = a.event_id
+            where a.staff_user_id = target and e.organization_id = i.organization_id
+              and a.revoked_at is null and not (a.id = any(assignments))) then
+            raise sqlstate 'PZ003';
+          end if;
+          if not membership_private.google_target(target, addr) then
+            raise insufficient_privilege using message = 'Verified Google session required';
+          end if;
+          ts := clock_timestamp();
+          if ts >= i.expires_at then raise sqlstate 'PZ002'; end if;
+        exception
+          when unique_violation or sqlstate 'PZ003' then problem := 'conflict';
+          when sqlstate 'PZ002' then problem := 'expired';
+        end;
+        if problem is null then
+          perform membership_private.record_attempt(i.issuer, ts,
+            case when i.head_revision is null then 'assign' else 'head_assign' end,
+            null, i.organization_id, 'staff', 'assigned', false, membership_private.snapshot(m), null);
+          update membership_private.staff_invitations set status = 'activated', email = null,
+            resolved_by = target, resolved_at = ts, membership = membership_private.snapshot(m),
+            assignment_ids = assignments where id = i.id;
+          activated := activated + 1;
+          continue;
+        end if;
+      end if;
+    end if;
+    ts := clock_timestamp();
+    if ts >= i.expires_at or problem = 'expired' then
+      update membership_private.staff_invitations set status = 'expired', email = null,
+        resolved_at = expires_at where id = i.id;
+      expired := expired + 1;
+    else
+      update membership_private.staff_invitations set status = 'failed', email = null,
+        resolved_at = ts, failure = problem where id = i.id;
+      failed := failed + 1;
+    end if;
+  end loop;
+  return jsonb_build_object('status', 'ok', 'activated', activated, 'failed', failed, 'expired', expired,
+    'more', exists (select from membership_private.staff_invitations where email = addr and status = 'pending'));
+exception when lock_not_available or deadlock_detected then
+  return jsonb_build_object('status', 'busy');
+end;
+$fn$;
+
+commit;
