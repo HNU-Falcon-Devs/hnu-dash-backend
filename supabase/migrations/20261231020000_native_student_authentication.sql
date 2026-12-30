@@ -1,20 +1,24 @@
--- DASH-AUTH-IMPLEMENTATION-001: Native Supabase Student Authentication & Onboarding Contracts
+-- DASH-AUTH-IMPLEMENTATION-001 (Corrective Revision R1):
+-- Native Supabase Student Authentication, Existing-Account Continuity, and Closed-Alpha Onboarding
 --
 -- Establishes:
---   1. Admin/Head-provisioned account security registry (`identity_private.account_security`),
+--   1. Student-only account security registry (`identity_private.account_security`),
 --      authoritative institutional Google identity registry (`identity_private.institutional_identities`),
---      and append-only lifecycle audit log (`identity_private.account_lifecycle_audit`).
+--      and immutable append-only lifecycle audit log (`identity_private.account_lifecycle_audit`).
 --   2. Server-only login identifier resolution (`service_resolve_login_email_v1`),
---      authorized provisioning (`can_authorize_account_provisioning_v1`,
---      `service_register_provisioned_account_v1`), and assisted recovery
+--      authorized student provisioning (`can_authorize_account_provisioning_v1`,
+--      `service_register_provisioned_account_v1`), existing-account continuity transition &
+--      exception classification (`service_transition_existing_account_v1`,
+--      `service_list_legacy_account_exceptions_v1`), and assisted recovery
 --      (`service_initiate_assisted_recovery_v1`).
---   3. Server-enforced mandatory onboarding:
---      - Students: BOTH >=12-char password replacement AND verified `@hnu.edu.ph` Google link.
---      - Non-student officers: >=12-char password replacement (institutional email optional).
---   4. Recovery session fencing (`fence_sessions_after_recovery_v1`, `session_valid_after`).
---   5. Removal of obsolete `@hnu.edu.ph` / `students.institutional_email` assumptions from
---      operational, authorization, roster, attendance, dispute, and Mobile 5-key identity RPCs,
---      while preserving 100% backward compatibility for existing pre-migration `@hnu.edu.ph` accounts.
+--   3. Closed-alpha compatible mandatory two-step onboarding (`is_onboarding_eligible`,
+--      updated `check_alpha_request`): every provisioned student must complete BOTH
+--      >=12-character password replacement AND verified `@hnu.edu.ph` Google linking
+--      before `hnu_verified_user()` unlocks normal operational RPCs and RLS.
+--   4. Post-recovery session fencing (`fence_sessions_after_recovery_v1`, `session_valid_after`).
+--   5. Removal of obsolete inline `@hnu.edu.ph` / `students.institutional_email` assumptions
+--      across operational, attendance, dispute, and Mobile 5-key identity RPCs while
+--      preserving 100% compatibility for pre-migration legacy `@hnu.edu.ph` accounts.
 
 begin;
 
@@ -24,7 +28,7 @@ begin;
 
 create table identity_private.account_security (
   user_id uuid primary key references auth.users(id) on delete restrict,
-  account_kind text not null check (account_kind in ('student', 'non_student_officer')),
+  account_kind text not null default 'student' check (account_kind = 'student'),
   login_identifier text not null unique check (
     login_identifier = lower(btrim(login_identifier))
     and login_identifier collate "C" ~ '^[a-z0-9][a-z0-9._-]{0,63}$'
@@ -34,6 +38,7 @@ create table identity_private.account_security (
   initial_pw_hash_digest text not null check (initial_pw_hash_digest ~ '^[0-9a-f]{64}$'),
   password_changed_at timestamptz,
   session_valid_after timestamptz,
+  suspended_at timestamptz,
   provisioned_by uuid references auth.users(id) on delete restrict,
   provisioned_org_id uuid references public.organizations(id) on delete restrict,
   created_at timestamptz not null default now(),
@@ -55,6 +60,7 @@ create table identity_private.account_lifecycle_audit (
   event_type text not null check (
     event_type in (
       'provisioned',
+      'legacy_transitioned',
       'password_rotated',
       'hnu_linked',
       'hnu_unlinked',
@@ -91,7 +97,7 @@ revoke all on function identity_private.prevent_account_audit_mutation()
   from public, anon, authenticated, service_role;
 
 -- =============================================================================
--- 2. Private identity resolution, uniqueness, and session-fencing helpers
+-- 2. Private identity resolution, uniqueness, onboarding, and fencing helpers
 -- =============================================================================
 
 create function identity_private.unique_hnu_email(n text, uid uuid)
@@ -164,14 +170,14 @@ end;
 $fn$;
 
 -- Resolves a user's verified unique @hnu.edu.ph email:
---   - Provisioned accounts: ONLY from a live verified linked Google identity recorded in
---     identity_private.institutional_identities.
---   - Legacy unmigrated accounts: from verified linked Google or strict confirmed primary @hnu.edu.ph.
+--   - Provisioned/transitioned student accounts: ONLY from a live verified linked Google
+--     identity recorded in identity_private.institutional_identities.
+--   - Legacy pre-migration accounts: from verified linked Google or strict confirmed primary @hnu.edu.ph.
 create function identity_private.resolved_hnu_email(uid uuid)
 returns text language plpgsql stable security definer set search_path = '' as $fn$
 declare
   u auth.users%rowtype;
-  v_is_provisioned boolean;
+  v_is_managed boolean;
   v_linked_email text;
   v_linked_gid uuid;
   primary_hnu text := null;
@@ -189,9 +195,9 @@ begin
   if not found then return null; end if;
 
   select exists (select 1 from identity_private.account_security s where s.user_id = uid)
-    into v_is_provisioned;
+    into v_is_managed;
 
-  if v_is_provisioned then
+  if v_is_managed then
     select l.hnu_email, l.google_identity_id
       into v_linked_email, v_linked_gid
       from identity_private.institutional_identities l
@@ -240,22 +246,68 @@ begin
 end;
 $fn$;
 
+-- True ONLY for an admin-provisioned/transitioned active student currently completing
+-- mandatory onboarding (password rotation and/or HNU Google linking). Used by
+-- check_alpha_request() so onboarding remains reachable under closed alpha without
+-- relaxing hnu_verified_user() on any operational RPC or RLS policy.
+create function identity_private.is_onboarding_eligible(uid uuid)
+returns boolean language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  acc identity_private.account_security%rowtype;
+begin
+  if uid is null then return false; end if;
+
+  if not exists (select 1 from identity_private.admission) then
+    return false;
+  end if;
+
+  if not exists (
+    select 1 from auth.users u
+     where u.id = uid
+       and u.email_confirmed_at is not null
+       and u.is_anonymous is not true
+       and u.deleted_at is null
+       and (u.banned_until is null or u.banned_until <= now())
+  ) then
+    return false;
+  end if;
+
+  select * into acc from identity_private.account_security s where s.user_id = uid;
+  if not found then return false; end if;
+  if acc.suspended_at is not null then return false; end if;
+  if not identity_private.session_fenced_ok(uid, acc.session_valid_after) then
+    return false;
+  end if;
+
+  if not exists (
+    select 1
+      from public.profiles p
+      join public.students st on st.student_id = p.student_id
+     where p.user_id = uid
+       and st.active
+       and lower(st.student_id) = acc.login_identifier
+  ) then
+    return false;
+  end if;
+
+  return acc.must_change_password or identity_private.resolved_hnu_email(uid) is null;
+end;
+$fn$;
+
 -- Authoritative operational verification predicate shared by hnu_verified_user()
 -- and all organization, event, staff, offline-capture, finalization, and dispute RPCs.
+-- Student-only enforcement (R3): every provisioned/transitioned account requires an active
+-- masterlist student binding, completed >=12-char password rotation, verified unique
+-- @hnu.edu.ph Google identity, unsuspended status, and valid unfenced session.
 create function identity_private.is_verified_account(uid uuid)
 returns boolean language plpgsql stable security definer set search_path = '' as $fn$
 declare
   u auth.users%rowtype;
   acc identity_private.account_security%rowtype;
-  v_owner uuid;
-  v_has_admission boolean := false;
-  v_hnu text;
 begin
   if uid is null then return false; end if;
 
-  select true, a.alpha_owner into v_has_admission, v_owner
-    from identity_private.admission a;
-  if not coalesce(v_has_admission, false) then
+  if not exists (select 1 from identity_private.admission) then
     return false;
   end if;
 
@@ -269,31 +321,23 @@ begin
 
   select * into acc from identity_private.account_security s where s.user_id = uid;
   if found then
-    if acc.must_change_password then
+    if acc.suspended_at is not null or acc.must_change_password then
       return false;
     end if;
     if not identity_private.session_fenced_ok(uid, acc.session_valid_after) then
       return false;
     end if;
-    if acc.account_kind = 'student' then
-      v_hnu := identity_private.resolved_hnu_email(uid);
-      if v_hnu is null then
-        return false;
-      end if;
-      if v_owner is not null then
-        return identity_private.admitted(v_hnu, uid);
-      end if;
-      return true;
+    if identity_private.resolved_hnu_email(uid) is null then
+      return false;
     end if;
-    -- non_student_officer: institutional email is optional when closed alpha is inactive.
-    if v_owner is not null then
-      v_hnu := identity_private.resolved_hnu_email(uid);
-      if v_hnu is not null then
-        return identity_private.admitted(v_hnu, uid);
-      end if;
-      return uid = v_owner and exists (select 1 from public.platform_admins p where p.user_id = uid);
-    end if;
-    return true;
+    return exists (
+      select 1
+        from public.profiles p
+        join public.students st on st.student_id = p.student_id
+       where p.user_id = uid
+         and st.active
+         and lower(st.student_id) = acc.login_identifier
+    );
   end if;
 
   -- Legacy pre-migration account path: preserves exact institutional + closed-alpha semantics.
@@ -302,8 +346,8 @@ end;
 $fn$;
 
 -- Resolves an active student_id for either:
---   - Provisioned student accounts (bound at provisioning via profiles + account_security,
---     with ZERO requirement that students.institutional_email be populated), or
+--   - Provisioned/transitioned student accounts (bound via profiles + account_security,
+--     requiring zero students.institutional_email directory entry), or
 --   - Legacy pre-migration @hnu.edu.ph accounts (preserving exact institutional_email matching).
 create function identity_private.resolved_student_id(uid uuid)
 returns text language plpgsql stable security definer set search_path = '' as $fn$
@@ -316,7 +360,7 @@ begin
 
   select * into acc from identity_private.account_security s where s.user_id = uid;
   if found then
-    if acc.account_kind <> 'student' or not identity_private.is_verified_account(uid) then
+    if not identity_private.is_verified_account(uid) then
       return null;
     end if;
     select s.student_id into v_sid
@@ -328,13 +372,17 @@ begin
     return v_sid;
   end if;
 
-  -- Legacy pre-migration student resolution path.
+  -- Legacy pre-migration student resolution path (pure STABLE check).
   select membership_private.valid_email(u.email) into v_email
     from auth.users u
    where u.id = uid
      and u.email_confirmed_at is not null
      and u.deleted_at is null;
-  if v_email is null or not identity_private.unique_auth_email(v_email, uid) then
+  if v_email is null or exists (
+    select 1 from auth.users x
+     where x.id <> uid
+       and membership_private.valid_email(x.email) = v_email
+  ) then
     return null;
   end if;
 
@@ -351,17 +399,37 @@ $fn$;
 revoke all on function identity_private.unique_hnu_email(text, uuid),
   identity_private.session_fenced_ok(uuid, timestamptz),
   identity_private.resolved_hnu_email(uuid),
+  identity_private.is_onboarding_eligible(uuid),
   identity_private.is_verified_account(uuid),
   identity_private.resolved_student_id(uuid)
   from public, anon, authenticated, service_role;
 
 -- =============================================================================
--- 3. Central verification gate & server-only provisioning / login / recovery RPCs
+-- 3. Central verification gate, closed-alpha pre-request compatibility, and
+--    server-only provisioning / transition / login / recovery RPCs
 -- =============================================================================
 
 create or replace function public.hnu_verified_user()
 returns boolean language sql stable security definer set search_path = '' as $fn$
   select identity_private.is_verified_account(auth.uid());
+$fn$;
+
+-- Closed-alpha PostgREST pre-request hook (R2): preserves strict fail-closed denial
+-- for unprovisioned/revoked callers while allowing admin-provisioned students to reach
+-- onboarding RPCs before operational admission. Operational RPCs/RLS still require
+-- public.hnu_verified_user() = true.
+create or replace function public.check_alpha_request()
+returns void language plpgsql stable security definer set search_path = '' as $fn$
+begin
+  if not exists (select 1 from identity_private.admission) then
+    raise insufficient_privilege using message = 'Account not eligible';
+  end if;
+  if not exists (select 1 from identity_private.admission where alpha_owner is null)
+     and not public.hnu_verified_user()
+     and not identity_private.is_onboarding_eligible(auth.uid()) then
+    raise insufficient_privilege using message = 'Account not eligible';
+  end if;
+end;
 $fn$;
 
 -- Authorizes either a verified Platform Admin (global or org-scoped) OR an active
@@ -398,14 +466,13 @@ begin
 end;
 $fn$;
 
--- Server-only registration called immediately after GoTrue POST /auth/v1/admin/users.
--- Enforces provisioning authority, masterlist existence, immutable display_name=full_name
--- for students, atomic profiles binding, and initial password hash digest recording.
+-- Server-only student provisioning registration called immediately after GoTrue
+-- POST /auth/v1/admin/users. Enforces student-only identity (R3), authoritative
+-- masterlist full_name as display_name, atomic profiles binding, and initial
+-- password hash digest recording.
 create function public.service_register_provisioned_account_v1(
   p_user_id uuid,
-  p_account_kind text,
   p_login_identifier text,
-  p_display_name text,
   p_student_id text,
   p_actor_user_id uuid,
   p_organization_id uuid default null
@@ -413,7 +480,7 @@ create function public.service_register_provisioned_account_v1(
 returns jsonb language plpgsql security definer set search_path = '' as $fn$
 declare
   v_norm_id text := lower(btrim(coalesce(p_login_identifier, '')));
-  v_display text := btrim(coalesce(p_display_name, ''));
+  v_raw_sid text := btrim(coalesce(p_student_id, ''));
   v_digest text;
   v_auth_email text;
   v_confirmed timestamptz;
@@ -424,9 +491,10 @@ begin
   end if;
 
   if p_user_id is null
-     or p_account_kind not in ('student', 'non_student_officer')
+     or v_raw_sid = ''
+     or lower(v_raw_sid) <> v_norm_id
      or v_norm_id !~ '^[a-z0-9][a-z0-9._-]{0,63}$' then
-    raise exception 'Invalid provisioned account parameters' using errcode = '22023';
+    raise exception 'Student login identifier must match canonical student_id' using errcode = '22023';
   end if;
 
   select encode(extensions.digest(u.encrypted_password, 'sha256'), 'hex'),
@@ -447,43 +515,30 @@ begin
     raise exception 'Auth email does not match provisioned account policy' using errcode = '22023';
   end if;
 
-  if p_account_kind = 'student' then
-    if p_student_id is null or lower(btrim(p_student_id)) <> v_norm_id then
-      raise exception 'Student login identifier must match canonical student_id' using errcode = '22023';
-    end if;
-    select btrim(s.full_name) into v_student_name
-      from public.students s
-     where s.student_id = btrim(p_student_id)
-       and s.active
-     for share;
-    if v_student_name is null then
-      raise exception 'Active masterlist student record required' using errcode = '22023';
-    end if;
-    v_display := v_student_name;
+  select btrim(s.full_name) into v_student_name
+    from public.students s
+   where s.student_id = v_raw_sid
+     and s.active
+   for share;
+  if v_student_name is null then
+    raise exception 'Active masterlist student record required' using errcode = '22023';
+  end if;
 
-    if exists (
-      select 1 from public.profiles p
-       where p.student_id = btrim(p_student_id) and p.user_id <> p_user_id
-    ) then
-      raise exception 'Student already bound to another account' using errcode = '23505';
-    end if;
+  if exists (
+    select 1 from public.profiles p
+     where p.student_id = v_raw_sid and p.user_id <> p_user_id
+  ) then
+    raise exception 'Student already bound to another account' using errcode = '23505';
+  end if;
 
-    insert into public.profiles(user_id, student_id)
-    values (p_user_id, btrim(p_student_id))
-    on conflict (user_id) do update
-      set student_id = excluded.student_id
-     where public.profiles.student_id is null
-        or public.profiles.student_id = excluded.student_id;
-    if not found then
-      raise exception 'Account profile bound to a different student' using errcode = '23505';
-    end if;
-  else
-    if p_student_id is not null then
-      raise exception 'Non-student officer cannot bind a student_id' using errcode = '22023';
-    end if;
-    if length(v_display) not between 1 and 160 then
-      raise exception 'Display name required' using errcode = '22023';
-    end if;
+  insert into public.profiles(user_id, student_id)
+  values (p_user_id, v_raw_sid)
+  on conflict (user_id) do update
+    set student_id = excluded.student_id
+   where public.profiles.student_id is null
+      or public.profiles.student_id = excluded.student_id;
+  if not found then
+    raise exception 'Account profile bound to a different student' using errcode = '23505';
   end if;
 
   insert into identity_private.account_security(
@@ -491,7 +546,7 @@ begin
     must_change_password, initial_pw_hash_digest,
     provisioned_by, provisioned_org_id
   ) values (
-    p_user_id, p_account_kind, v_norm_id, v_display,
+    p_user_id, 'student', v_norm_id, v_student_name,
     true, v_digest,
     p_actor_user_id, p_organization_id
   );
@@ -505,15 +560,231 @@ begin
   return jsonb_build_object(
     'registered', true,
     'user_id', p_user_id,
-    'account_kind', p_account_kind,
+    'account_kind', 'student',
     'login_identifier', v_norm_id,
-    'display_name', v_display,
+    'display_name', v_student_name,
     'must_change_password', true
   );
 end;
 $fn$;
 
--- Server-only Student ID / officer login_identifier -> current auth.users.email resolver.
+-- Server-only existing-account continuity transition (R1):
+-- Transitions an existing pre-migration auth.users row onto Student ID login while
+-- preserving its exact auth.users.id UUID, memberships, attendance history, and audit
+-- attribution. Never merges accounts by matching name or email strings. Accounts without
+-- an established profiles.student_id require explicit Platform Admin (p_user_id, p_student_id)
+-- assignment after out-of-band verification.
+create function public.service_transition_existing_account_v1(
+  p_user_id uuid,
+  p_student_id text,
+  p_actor_user_id uuid,
+  p_require_password_rotation boolean default true
+)
+returns jsonb language plpgsql security definer set search_path = '' as $fn$
+declare
+  v_raw_sid text := btrim(coalesce(p_student_id, ''));
+  v_norm_id text := lower(v_raw_sid);
+  u auth.users%rowtype;
+  v_student public.students%rowtype;
+  v_existing_profile_sid text;
+  v_has_profile boolean := false;
+  v_digest text;
+  v_gid uuid;
+  v_google_email text;
+  v_google_count integer := 0;
+  v_user_hnu text;
+  v_ts timestamptz := clock_timestamp();
+begin
+  if p_actor_user_id is null
+     or not identity_private.is_verified_account(p_actor_user_id)
+     or not exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id) then
+    raise exception 'Platform Admin authorization required for account transition' using errcode = '42501';
+  end if;
+
+  if p_user_id is null or v_raw_sid = '' or v_norm_id !~ '^[a-z0-9][a-z0-9._-]{0,63}$' then
+    raise exception 'Valid existing user_id and canonical student_id required' using errcode = '22023';
+  end if;
+
+  select * into u from auth.users
+   where id = p_user_id
+     and email_confirmed_at is not null
+     and is_anonymous is not true
+     and deleted_at is null
+     and (banned_until is null or banned_until <= v_ts)
+   for update;
+  if not found then
+    raise exception 'Eligible existing Auth user not found' using errcode = '22023';
+  end if;
+
+  if exists (select 1 from identity_private.account_security s where s.user_id = p_user_id) then
+    raise exception 'Account is already transitioned' using errcode = '23505';
+  end if;
+
+  if coalesce(u.encrypted_password, '') = '' then
+    raise exception 'Set a single-use temporary password in Auth before transitioning a passwordless account'
+      using errcode = '22023';
+  end if;
+  v_digest := encode(extensions.digest(u.encrypted_password, 'sha256'), 'hex');
+
+  select * into v_student from public.students s
+   where s.student_id = v_raw_sid and s.active
+   for share;
+  if not found then
+    raise exception 'Active masterlist student record required for transition' using errcode = '22023';
+  end if;
+
+  -- Never merge accounts or rebind a conflicting student association.
+  select p.student_id into v_existing_profile_sid
+    from public.profiles p where p.user_id = p_user_id for update;
+  v_has_profile := found;
+  if v_existing_profile_sid is not null and v_existing_profile_sid <> v_raw_sid then
+    raise exception 'Existing profile is already bound to a different student_id' using errcode = '23505';
+  end if;
+  if exists (
+    select 1 from public.profiles p where p.student_id = v_raw_sid and p.user_id <> p_user_id
+  ) then
+    raise exception 'Target student_id is already bound to another Auth account' using errcode = '23505';
+  end if;
+
+  -- If the student masterlist row already records an institutional_email, verify it does not
+  -- conflict with the existing Auth account's confirmed @hnu.edu.ph email.
+  v_user_hnu := membership_private.valid_email(u.email);
+  if v_student.institutional_email is not null
+     and v_user_hnu is not null
+     and v_student.institutional_email <> v_user_hnu then
+    raise exception 'Existing Auth email conflicts with masterlist institutional_email' using errcode = '23505';
+  end if;
+
+  -- Preserve existing unique verified @hnu.edu.ph Google identity without forcing re-link.
+  select count(*),
+         (array_agg(i.id order by i.created_at, i.id))[1],
+         (array_agg(membership_private.valid_email(coalesce(i.email, i.identity_data->>'email')) order by i.created_at, i.id))[1]
+    into v_google_count, v_gid, v_google_email
+    from auth.identities i
+   where i.user_id = p_user_id
+     and i.provider = 'google'
+     and i.identity_data->>'email_verified' = 'true'
+     and lower(coalesce(i.email, i.identity_data->>'email', '')) ~ '^[^@[:space:]]+@hnu[.]edu[.]ph$';
+
+  if v_google_count > 1 then
+    raise exception 'Ambiguous multiple HNU Google identities on existing account' using errcode = '23505';
+  end if;
+  if v_google_count = 1 and v_google_email is not null then
+    if not identity_private.unique_hnu_email(v_google_email, p_user_id) then
+      raise exception 'Existing HNU Google identity conflicts with another account' using errcode = '23505';
+    end if;
+    if v_student.institutional_email is not null and v_student.institutional_email <> v_google_email then
+      raise exception 'Existing Google email conflicts with masterlist institutional_email' using errcode = '23505';
+    end if;
+  end if;
+
+  if not v_has_profile then
+    insert into public.profiles(user_id, student_id) values (p_user_id, v_raw_sid);
+  elsif v_existing_profile_sid is null then
+    update public.profiles set student_id = v_raw_sid where user_id = p_user_id and student_id is null;
+  end if;
+
+  insert into identity_private.account_security(
+    user_id, account_kind, login_identifier, display_name,
+    must_change_password, initial_pw_hash_digest,
+    password_changed_at, provisioned_by, created_at, updated_at
+  ) values (
+    p_user_id, 'student', v_norm_id, btrim(v_student.full_name),
+    coalesce(p_require_password_rotation, true), v_digest,
+    case when coalesce(p_require_password_rotation, true) then null else v_ts end,
+    p_actor_user_id, v_ts, v_ts
+  );
+
+  if v_google_count = 1 and v_gid is not null and v_google_email is not null then
+    insert into identity_private.institutional_identities(user_id, hnu_email, google_identity_id, linked_at)
+    values (p_user_id, v_google_email, v_gid, v_ts)
+    on conflict (user_id) do update
+      set hnu_email = excluded.hnu_email,
+          google_identity_id = excluded.google_identity_id;
+  end if;
+
+  insert into identity_private.account_lifecycle_audit(
+    event_type, target_user_id, actor_user_id, occurred_at
+  ) values (
+    'legacy_transitioned', p_user_id, p_actor_user_id, v_ts
+  );
+
+  return jsonb_build_object(
+    'transitioned', true,
+    'user_id', p_user_id,
+    'login_identifier', v_norm_id,
+    'display_name', btrim(v_student.full_name),
+    'must_change_password', coalesce(p_require_password_rotation, true),
+    'hnu_google_preserved', (v_google_count = 1 and v_gid is not null),
+    'exception_profile_bound', (v_existing_profile_sid is null)
+  );
+end;
+$fn$;
+
+-- Server-only read-only diagnostic classifying pre-migration accounts needing transition
+-- or explicit Platform Admin exception handling (never auto-merges accounts).
+create function public.service_list_legacy_account_exceptions_v1(
+  p_actor_user_id uuid,
+  p_limit integer default 100,
+  p_offset integer default 0
+)
+returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  v_items jsonb;
+begin
+  if p_actor_user_id is null
+     or not identity_private.is_verified_account(p_actor_user_id)
+     or not exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id) then
+    raise exception 'Platform Admin authorization required' using errcode = '42501';
+  end if;
+  if p_limit is null or p_limit not between 1 and 100 or p_offset is null or p_offset < 0 then
+    raise exception 'Invalid pagination' using errcode = '22023';
+  end if;
+
+  select coalesce(jsonb_agg(to_jsonb(page) order by page.user_id), '[]'::jsonb)
+    into v_items
+    from (
+      select
+        u.id as user_id,
+        p.student_id as existing_profile_student_id,
+        (coalesce(u.encrypted_password, '') <> '') as has_password_identity,
+        exists (
+          select 1 from auth.identities i
+           where i.user_id = u.id and i.provider = 'google'
+             and i.identity_data->>'email_verified' = 'true'
+             and lower(coalesce(i.email, i.identity_data->>'email', '')) ~ '^[^@[:space:]]+@hnu[.]edu[.]ph$'
+        ) as has_verified_google_hnu,
+        exists (
+          select 1 from public.organization_memberships m where m.user_id = u.id and m.active
+        ) as has_org_memberships,
+        exists (
+          select 1 from public.platform_admins a where a.user_id = u.id
+        ) as is_platform_admin,
+        case
+          when u.deleted_at is not null or u.email_confirmed_at is null or u.is_anonymous is true
+            or (u.banned_until is not null and u.banned_until > now())
+            then 'ambiguous_or_unconfirmed'
+          when membership_private.valid_email(u.email) is not null
+            and not identity_private.unique_hnu_email(membership_private.valid_email(u.email), u.id)
+            then 'ambiguous_or_unconfirmed'
+          when p.student_id is null then 'missing_student_id'
+          when s.student_id is null or not s.active then 'inactive_student_record'
+          else 'ready_linked_profile'
+        end as classification
+      from auth.users u
+      left join identity_private.account_security acc on acc.user_id = u.id
+      left join public.profiles p on p.user_id = u.id
+      left join public.students s on s.student_id = p.student_id
+      where acc.user_id is null
+      order by u.id
+      limit p_limit offset p_offset
+    ) page;
+
+  return jsonb_build_object('items', v_items);
+end;
+$fn$;
+
+-- Server-only Student ID -> current auth.users.email resolver.
 -- Never granted to anon or authenticated; callers must return generic credential errors.
 create function public.service_resolve_login_email_v1(p_identifier text)
 returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
@@ -529,6 +800,7 @@ begin
          u.email as auth_email,
          s.account_kind,
          s.must_change_password,
+         (s.suspended_at is not null) as suspended,
          exists (
            select 1 from identity_private.institutional_identities ii where ii.user_id = u.id
          ) as hnu_linked
@@ -536,6 +808,7 @@ begin
     from identity_private.account_security s
     join auth.users u on u.id = s.user_id
    where s.login_identifier = v_norm
+     and s.suspended_at is null
      and u.email_confirmed_at is not null
      and u.deleted_at is null
      and (u.banned_until is null or u.banned_until <= now());
@@ -555,8 +828,9 @@ end;
 $fn$;
 
 -- Server-only assisted recovery finalizer called immediately AFTER GoTrue Admin API
--- updates the target account to a single-use CSPRNG temporary password.
--- Revokes all active sessions, fences prior JWTs, and forces mandatory password replacement.
+-- updates the target account to a single-use CSPRNG temporary password (never a
+-- predictable initial password). Revokes all active sessions, fences prior JWTs,
+-- and forces mandatory >=12-char password replacement.
 create function public.service_initiate_assisted_recovery_v1(
   p_target_user_id uuid,
   p_actor_user_id uuid,
@@ -584,7 +858,6 @@ begin
     raise exception 'Target provisioned account not found' using errcode = '22023';
   end if;
 
-  -- Scoped organization heads may only recover accounts provisioned in or active in their org.
   if not exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id)
      and v_acc.provisioned_org_id is distinct from p_organization_id
      and not exists (
@@ -635,12 +908,16 @@ end;
 $fn$;
 
 revoke all on function public.can_authorize_account_provisioning_v1(uuid, uuid),
-  public.service_register_provisioned_account_v1(uuid, text, text, text, text, uuid, uuid),
+  public.service_register_provisioned_account_v1(uuid, text, text, uuid, uuid),
+  public.service_transition_existing_account_v1(uuid, text, uuid, boolean),
+  public.service_list_legacy_account_exceptions_v1(uuid, integer, integer),
   public.service_resolve_login_email_v1(text),
   public.service_initiate_assisted_recovery_v1(uuid, uuid, uuid)
   from public, anon, authenticated;
 grant execute on function public.can_authorize_account_provisioning_v1(uuid, uuid),
-  public.service_register_provisioned_account_v1(uuid, text, text, text, text, uuid, uuid),
+  public.service_register_provisioned_account_v1(uuid, text, text, uuid, uuid),
+  public.service_transition_existing_account_v1(uuid, text, uuid, boolean),
+  public.service_list_legacy_account_exceptions_v1(uuid, integer, integer),
   public.service_resolve_login_email_v1(text),
   public.service_initiate_assisted_recovery_v1(uuid, uuid, uuid)
   to service_role;
@@ -650,6 +927,7 @@ grant execute on function public.can_authorize_account_provisioning_v1(uuid, uui
 -- =============================================================================
 
 -- Confirms GoTrue replaced the initial/temporary password hash before clearing must_change_password.
+-- Safe and idempotent on retry once password rotation has already been confirmed.
 create function public.confirm_password_rotated_v1()
 returns jsonb language plpgsql security definer set search_path = '' as $fn$
 declare
@@ -667,7 +945,7 @@ begin
     from identity_private.account_security s
    where s.user_id = uid
    for update;
-  if not found then
+  if not found or v_acc.suspended_at is not null then
     raise exception 'Account security record not found' using errcode = '42501';
   end if;
 
@@ -683,7 +961,22 @@ begin
      and u.deleted_at is null
      and (u.banned_until is null or u.banned_until <= v_ts);
 
-  if v_cur_digest is null or v_cur_digest = v_acc.initial_pw_hash_digest then
+  if v_cur_digest is null then
+    raise exception 'Initial password must be changed before continuing' using errcode = '42501';
+  end if;
+
+  -- Idempotent retry if password rotation already completed cleanly.
+  if not v_acc.must_change_password then
+    v_linked := identity_private.resolved_hnu_email(uid) is not null;
+    return jsonb_build_object(
+      'rotated', true,
+      'replayed', true,
+      'user_id', uid,
+      'requires_hnu_google_link', (not v_linked)
+    );
+  end if;
+
+  if v_cur_digest = v_acc.initial_pw_hash_digest then
     raise exception 'Initial password must be changed before continuing' using errcode = '42501';
   end if;
 
@@ -704,21 +997,21 @@ begin
 
   return jsonb_build_object(
     'rotated', true,
+    'replayed', false,
     'user_id', uid,
-    'requires_hnu_google_link', (v_acc.account_kind = 'student' and not v_linked)
+    'requires_hnu_google_link', (not v_linked)
   );
 end;
 $fn$;
 
 -- Synchronizes the caller's newly linked Google identity into institutional_identities.
 -- Enforces password rotation completed first, exact @hnu.edu.ph domain, email_verified=true,
--- and global cross-account uniqueness.
+-- and global cross-account uniqueness. Idempotent on retry.
 create function public.sync_hnu_identity_link()
 returns jsonb language plpgsql volatile security definer set search_path = ''
 set lock_timeout = '250ms' as $fn$
 declare
   uid uuid := auth.uid();
-  u auth.users%rowtype;
   v_acc identity_private.account_security%rowtype;
   v_has_acc boolean := false;
   v_gid uuid := null;
@@ -726,18 +1019,20 @@ declare
   v_valid_email text := null;
   v_verified boolean := false;
   v_hnu_count integer := 0;
+  v_existing_email text;
+  v_existing_gid uuid;
   v_ts timestamptz := clock_timestamp();
 begin
   if uid is null then
     raise exception 'Forbidden' using errcode = '42501';
   end if;
 
-  select * into u from auth.users
-   where id = uid
-     and email_confirmed_at is not null
-     and is_anonymous is not true
-     and deleted_at is null
-     and (banned_until is null or banned_until <= v_ts)
+  perform 1 from auth.users u
+   where u.id = uid
+     and u.email_confirmed_at is not null
+     and u.is_anonymous is not true
+     and u.deleted_at is null
+     and (u.banned_until is null or u.banned_until <= v_ts)
    for share nowait;
   if not found then
     raise exception 'Forbidden' using errcode = '42501';
@@ -746,6 +1041,9 @@ begin
   select * into v_acc from identity_private.account_security s where s.user_id = uid;
   v_has_acc := found;
   if v_has_acc then
+    if v_acc.suspended_at is not null then
+      raise exception 'Forbidden' using errcode = '42501';
+    end if;
     if v_acc.must_change_password then
       raise exception 'Complete mandatory password change before linking HNU Google identity'
         using errcode = '42501';
@@ -804,6 +1102,11 @@ begin
     );
   end if;
 
+  select l.hnu_email, l.google_identity_id
+    into v_existing_email, v_existing_gid
+    from identity_private.institutional_identities l
+   where l.user_id = uid;
+
   begin
     insert into identity_private.institutional_identities(user_id, hnu_email, google_identity_id, linked_at)
     values (uid, v_valid_email, v_gid, v_ts)
@@ -825,11 +1128,13 @@ begin
     return jsonb_build_object('status', 'conflict', 'google_identity_id', v_gid);
   end if;
 
-  insert into identity_private.account_lifecycle_audit(
-    event_type, target_user_id, actor_user_id, occurred_at
-  ) values (
-    'hnu_linked', uid, uid, v_ts
-  );
+  if v_existing_email is distinct from v_valid_email or v_existing_gid is distinct from v_gid then
+    insert into identity_private.account_lifecycle_audit(
+      event_type, target_user_id, actor_user_id, occurred_at
+    ) values (
+      'hnu_linked', uid, uid, v_ts
+    );
+  end if;
 
   return jsonb_build_object(
     'status', 'linked',
@@ -869,8 +1174,13 @@ begin
 
   select * into v_acc from identity_private.account_security s where s.user_id = uid;
   v_has_acc := found;
-  if v_has_acc and not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
-    return jsonb_build_object('allowed', false, 'reason', 'session_fenced');
+  if v_has_acc then
+    if v_acc.suspended_at is not null then
+      return jsonb_build_object('allowed', false, 'reason', 'suspended');
+    end if;
+    if not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
+      return jsonb_build_object('allowed', false, 'reason', 'session_fenced');
+    end if;
   end if;
 
   select i.id into v_gid
@@ -898,7 +1208,7 @@ begin
     'reason', 'ok',
     'google_identity_id', v_gid,
     'fallback_email', case when v_has_acc then v_acc.login_identifier || '@id.hnudash.invalid' else null end,
-    'will_gate_student_access', (v_has_acc and v_acc.account_kind = 'student')
+    'will_gate_student_access', v_has_acc
   );
 end;
 $fn$;
@@ -918,8 +1228,13 @@ begin
 
   select * into v_acc from identity_private.account_security s where s.user_id = uid for update;
   v_has_acc := found;
-  if v_has_acc and not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
-    raise exception 'Session expired or revoked' using errcode = '42501';
+  if v_has_acc then
+    if v_acc.suspended_at is not null then
+      raise exception 'Forbidden' using errcode = '42501';
+    end if;
+    if not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
+      raise exception 'Session expired or revoked' using errcode = '42501';
+    end if;
   end if;
 
   if exists (select 1 from auth.identities i where i.user_id = uid and i.provider = 'google') then
@@ -1032,7 +1347,7 @@ grant execute on function public.confirm_password_rotated_v1(),
 -- 5. Identity projection RPCs (preserving exact 5-key Mobile/Web contract)
 -- =============================================================================
 
--- Provisioned accounts cannot self-claim via legacy onboard_student_identity().
+-- Provisioned/transitioned student accounts cannot self-claim via legacy onboard_student_identity().
 create or replace function public.onboard_student_identity()
 returns jsonb language plpgsql security definer set search_path = ''
 set lock_timeout = '250ms' as $fn$
@@ -1089,6 +1404,8 @@ end;
 $fn$;
 
 -- Exact 5-key Flutter/Web contract: {user_id, verified_email, student, organization_roles, platform_admin}.
+-- Under student-only enforcement (R3), every fully onboarded managed account projects a
+-- non-null @hnu.edu.ph verified_email and non-null active student object.
 create or replace function public.my_account_identity()
 returns jsonb language plpgsql security definer set search_path = '' as $fn$
 declare
@@ -1162,12 +1479,11 @@ begin
 end;
 $fn$;
 
--- Full onboarding & account status contract for Web and Mobile shells.
+-- Full onboarding & account status contract for Web and Mobile Phase 5 shells.
 create function public.my_dash_account_v1()
 returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
 declare
   uid uuid := auth.uid();
-  u auth.users%rowtype;
   v_acc identity_private.account_security%rowtype;
   v_has_acc boolean := false;
   v_hnu_email text := null;
@@ -1177,26 +1493,46 @@ declare
   v_student jsonb := null;
   v_roles jsonb := '[]'::jsonb;
   v_admin boolean := false;
+  v_step text := 'complete';
 begin
   if uid is null then return null; end if;
 
-  select * into u from auth.users
-   where id = uid
-     and email_confirmed_at is not null
-     and is_anonymous is not true
-     and deleted_at is null
-     and (banned_until is null or banned_until <= now());
+  perform 1 from auth.users u
+   where u.id = uid
+     and u.email_confirmed_at is not null
+     and u.is_anonymous is not true
+     and u.deleted_at is null
+     and (u.banned_until is null or u.banned_until <= now());
   if not found then return null; end if;
 
   select * into v_acc from identity_private.account_security s where s.user_id = uid;
   v_has_acc := found;
-  if v_has_acc and not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
-    return null;
+  if v_has_acc then
+    if v_acc.suspended_at is not null then
+      return null;
+    end if;
+    if not identity_private.session_fenced_ok(uid, v_acc.session_valid_after) then
+      return null;
+    end if;
   end if;
 
   v_hnu_email := identity_private.resolved_hnu_email(uid);
   v_ready := public.hnu_verified_user();
   v_can_unlink := coalesce((public.can_unlink_hnu_identity()->>'allowed')::boolean, false);
+
+  if v_has_acc then
+    if v_acc.must_change_password then
+      v_step := 'change_password';
+    elsif v_hnu_email is null then
+      v_step := 'link_hnu_google';
+    elsif v_ready then
+      v_step := 'complete';
+    else
+      v_step := 'inactive_student';
+    end if;
+  elsif not v_ready then
+    v_step := 'ineligible';
+  end if;
 
   if v_ready then
     v_admin := public.is_platform_admin();
@@ -1219,7 +1555,7 @@ begin
 
   return jsonb_build_object(
     'user_id', uid,
-    'account_kind', case when v_has_acc then v_acc.account_kind else 'legacy' end,
+    'account_kind', case when v_has_acc then 'student' else 'legacy' end,
     'login_identifier', case when v_has_acc then v_acc.login_identifier else null end,
     'display_name', case
       when v_has_acc then v_acc.display_name
@@ -1227,9 +1563,10 @@ begin
       else null
     end,
     'must_change_password', case when v_has_acc then v_acc.must_change_password else false end,
-    'hnu_google_required', (v_has_acc and v_acc.account_kind = 'student'),
+    'hnu_google_required', v_has_acc,
     'hnu_linked', (v_hnu_email is not null),
     'verified_hnu_email', v_hnu_email,
+    'onboarding_step', v_step,
     'onboarding_complete', v_ready,
     'can_unlink_hnu', v_can_unlink,
     'student', v_student,
@@ -1486,13 +1823,9 @@ begin
     order by page.user_id), '[]'::jsonb) into result
   from (
     select m.user_id,
-           coalesce(
-             nullif(btrim(s.full_name, E' \t\r\n'), ''),
-             nullif(btrim(acc.display_name, E' \t\r\n'), '')
-           ) as full_name
+           nullif(btrim(s.full_name, E' \t\r\n'), '') as full_name
     from public.organization_memberships m
     join auth.users u on u.id = m.user_id
-    left join identity_private.account_security acc on acc.user_id = m.user_id
     left join public.students s on s.student_id = offline_b1_private.a42_identity(m.user_id)
     where m.organization_id = p_organization_id and m.active and m.role = 'staff'
       and case when p_purpose = 'event' then
@@ -1529,13 +1862,9 @@ begin
   into result
   from (
     select m.role, m.user_id,
-           coalesce(
-             nullif(btrim(s.full_name, E' \t\r\n'), ''),
-             nullif(btrim(acc.display_name, E' \t\r\n'), '')
-           ) as full_name
+           nullif(btrim(s.full_name, E' \t\r\n'), '') as full_name
     from public.organization_memberships m
     join auth.users u on u.id = m.user_id
-    left join identity_private.account_security acc on acc.user_id = m.user_id
     left join public.students s on s.student_id = offline_b1_private.a42_identity(m.user_id)
     where m.organization_id = p_organization_id and m.active
       and identity_private.is_verified_account(m.user_id)
@@ -1546,7 +1875,7 @@ end;
 $fn$;
 
 -- Update A4 / A4.2 student identity resolution to remove students.institutional_email dependency
--- for provisioned students while preserving exact legacy behavior for pre-migration accounts.
+-- for managed student accounts while preserving exact legacy behavior for pre-migration accounts.
 create or replace function offline_b1_private.a4_current_student()
 returns text language sql stable set search_path = '' as $fn$
   select identity_private.resolved_student_id(auth.uid());
@@ -1596,9 +1925,10 @@ begin
 end;
 $fn$;
 
--- Update A2 obligation candidate resolution so provisioned student officers resolve via
--- account_security + profiles + active students (without requiring students.institutional_email),
--- while preserving exact fail-closed resolution for legacy accounts and un-onboarded officers.
+-- Update A2 obligation candidate resolution (R3 student-only):
+-- Managed student officers resolve via account_security + profiles + active students
+-- (without requiring students.institutional_email); legacy pre-migration officers retain
+-- exact email-based resolution.
 create or replace function offline_b1_private.a2_candidate(ev public.events)
 returns jsonb language plpgsql stable set search_path = '' set timezone = 'UTC' as $fn$
 declare candidate jsonb;
@@ -1636,11 +1966,6 @@ begin
             when sp.student_id is null then 'no_active_roster_match'
             when m.profile_student_id is distinct from sp.student_id then 'unlinked_or_conflicting_profile'
             else 'resolved'
-          end
-        when m.account_kind = 'non_student_officer' then
-          case
-            when not m.account_verified then 'unverified'
-            else 'no_active_roster_match'
           end
         else
           case
