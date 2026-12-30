@@ -1,0 +1,279 @@
+"""Unit tests for scripts/check_release_readiness.py (no live DB required)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import check_release_readiness as cr  # noqa: E402
+
+
+def _make_snapshot(
+    *,
+    admit_trigger: bool = True,
+    approved_basis: bool = True,
+    active_keys: int = 1,
+    verify_keys: int = 0,
+    admission_rows: int = 1,
+    alpha_active: bool = True,
+    invite_count: int = 2,
+    hook_fn: bool = True,
+    hook_cfg: bool = True,
+    admin_count: int = 1,
+    orgs: dict[str, int] | None = None,
+    active_students: int = 10,
+    inst_emails: int = 10,
+) -> dict:
+    return {
+        "migrations": {
+            "admit_admin_created_org_trigger": admit_trigger,
+            "reviews_v2_approved_synthetic_basis_check": approved_basis,
+        },
+        "signing_keys": {
+            "active_signing_count": active_keys,
+            "verify_only_count": verify_keys,
+        },
+        "closed_alpha": {
+            "admission_row_count": admission_rows,
+            "alpha_active": alpha_active,
+            "alpha_invite_count": invite_count,
+            "pre_request_function_present": hook_fn,
+            "pre_request_configured": hook_cfg,
+        },
+        "platform_admins": {"count": admin_count},
+        "active_organizations": orgs
+        if orgs is not None
+        else {
+            "active_count": 2,
+            "ready_count": 2,
+            "incomplete_count": 0,
+            "entry_enabled_count": 2,
+            "a2_enabled_count": 2,
+            "populated_count": 2,
+            "with_leader_count": 2,
+            "with_staff_count": 2,
+        },
+        "students": {
+            "active_count": active_students,
+            "institutional_email_count": inst_emails,
+        },
+    }
+
+
+class TargetRestrictionTests(unittest.TestCase):
+    def test_loopback_uris_and_libpq_permitted(self) -> None:
+        cases = [
+            "postgresql://postgres:postgres@127.0.0.1:54322/postgres",
+            "postgres://postgres@localhost:5432/postgres",
+            "postgresql://postgres@[::1]:54322/postgres",
+            "postgresql:///postgres",
+            "postgresql:///postgres?host=/var/run/postgresql",
+            "postgresql:///postgres?hostaddr=127.0.0.1",
+            "host=127.0.0.1 port=54322 dbname=postgres user=postgres",
+            "host=localhost dbname=postgres",
+            "host='::1' dbname=postgres",
+            "host='/var/run/postgresql' dbname=postgres",
+            "hostaddr=127.0.0.1 dbname=postgres",
+            "dbname=postgres",
+        ]
+        for dsn in cases:
+            with self.subTest(dsn=dsn):
+                self.assertEqual(
+                    cr.classify_target(dsn, allow_remote=False, env={}),
+                    "local_loopback",
+                )
+
+    def test_remote_targets_rejected_without_both_gates(self) -> None:
+        remote_cases = [
+            ("postgresql://user:secret@db.example.supabase.co:5432/postgres", {}),
+            ("POSTGRESQL://user:secret@db.example.supabase.co:5432/postgres", {}),
+            ("host=db.example.supabase.co port=5432 dbname=postgres", {}),
+            ("hostaddr=203.0.113.10 dbname=postgres", {}),
+            ("postgresql://127.0.0.1,db.example.supabase.co:5432/postgres", {}),
+            ("postgresql:///postgres?host=db.example.supabase.co", {}),
+            ("postgresql:///postgres?hostaddr=10.0.0.5", {}),
+            ("postgresql:///postgres?service=prod", {}),
+            ("service=prod", {}),
+            ("dbname=postgres", {"PGHOST": "db.example.supabase.co"}),
+            ("dbname=postgres", {"PGHOSTADDR": "198.51.100.7"}),
+            ("dbname=postgres", {"PGSERVICE": "prod"}),
+        ]
+        for dsn, env in remote_cases:
+            with self.subTest(dsn=dsn, env=env):
+                with self.assertRaises(cr.PreflightError) as ctx:
+                    cr.classify_target(dsn, allow_remote=False, env=env)
+                self.assertIn("remote_target_denied", str(ctx.exception))
+
+                with self.assertRaises(cr.PreflightError):
+                    cr.classify_target(dsn, allow_remote=True, env=env)
+
+                env_with_flag = dict(env)
+                env_with_flag[cr.ALLOW_REMOTE_ENV] = "1"
+                with self.assertRaises(cr.PreflightError):
+                    cr.classify_target(dsn, allow_remote=False, env=env_with_flag)
+
+                self.assertEqual(
+                    cr.classify_target(dsn, allow_remote=True, env=env_with_flag),
+                    "remote_authorized",
+                )
+
+    def test_malformed_or_ambiguous_dsns_fail_closed(self) -> None:
+        bad_cases = [
+            "",
+            "   ",
+            "db.example.supabase.co",
+            "http://127.0.0.1:5432/postgres",
+            "host='unterminated dbname=postgres",
+            "postgresql://[::1:5432/postgres",
+            "postgresql://127.0.0.1:notaport/postgres",
+            "host=127.0.0.1 trailingtoken",
+            "postgresql://127.0.0.1/postgres\n",
+            "host='127.0.0.1\x01' dbname=postgres",
+        ]
+        env_remote = {cr.ALLOW_REMOTE_ENV: "1"}
+        for dsn in bad_cases:
+            with self.subTest(dsn=dsn):
+                with self.assertRaises(cr.PreflightError) as ctx:
+                    cr.classify_target(dsn, allow_remote=True, env=env_remote)
+                self.assertEqual(str(ctx.exception), "invalid_target_dsn")
+
+    def test_main_rejects_remote_without_leaking_hostname_or_secret(self) -> None:
+        secret_dsn = "postgresql://admin:Sup3rS3cret!@db.tenant-prod.supabase.co:5432/postgres"
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cr.main(["--dsn", secret_dsn])
+        self.assertEqual(code, 2)
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertIn("remote_target_denied", combined)
+        self.assertNotIn("Sup3rS3cret", combined)
+        self.assertNotIn("db.tenant-prod.supabase.co", combined)
+        self.assertNotIn("admin", combined)
+
+
+class ConfidentialityAndEvaluationTests(unittest.TestCase):
+    def test_preflight_sql_omits_org_identifiers_and_enforces_approved_policy(self) -> None:
+        self.assertNotIn("o.slug", cr.PREFLIGHT_SQL)
+        self.assertNotIn("o.name", cr.PREFLIGHT_SQL)
+        self.assertIn("synthetic_organizer_observation", cr.PREFLIGHT_SQL)
+        self.assertIn("synthetic_event_record", cr.PREFLIGHT_SQL)
+        self.assertIn("^synthetic:[A-Za-z0-9_-]{1,128}$", cr.PREFLIGHT_SQL)
+        self.assertIn("'''organizer_observation'''", cr.PREFLIGHT_SQL)
+        self.assertIn("'''event_record'''", cr.PREFLIGHT_SQL)
+
+    def test_sanitizes_psql_error_and_enforces_readonly_option(self) -> None:
+        fake_proc = subprocess.CompletedProcess(
+            args=["psql"],
+            returncode=2,
+            stdout="leak_stdout_token",
+            stderr="FATAL: password authentication failed for user secret_user at db.secret.internal",
+        )
+        with mock.patch.object(cr.subprocess, "run", return_value=fake_proc) as run_mock:
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cr.main(["--dsn", "postgresql://127.0.0.1:54322/postgres"])
+        self.assertEqual(code, 2)
+        called_env = run_mock.call_args.kwargs["env"]
+        self.assertIn("default_transaction_read_only=on", called_env["PGOPTIONS"])
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertIn("database_query_failed (exit_code=2)", combined)
+        for leak in ("secret_user", "db.secret.internal", "password", "leak_stdout_token"):
+            self.assertNotIn(leak, combined)
+
+    def test_json_and_text_output_contain_aggregate_counts_only(self) -> None:
+        snap = _make_snapshot()
+        with mock.patch.object(cr, "run_readonly_json", return_value=snap):
+            json_out = io.StringIO()
+            with contextlib.redirect_stdout(json_out):
+                code = cr.main(["--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(json_out.getvalue())
+        self.assertEqual(payload["overall"], "PASS")
+        self.assertEqual(payload["target_class"], "local_loopback")
+        self.assertNotIn("target", payload)
+        self.assertNotIn("organizations", payload)
+        org_check = next(c for c in payload["checks"] if c["name"] == "active_organizations")
+        self.assertEqual(org_check["status"], "PASS")
+        self.assertEqual(org_check["counts"]["active_count"], 2)
+        self.assertEqual(org_check["counts"]["ready_count"], 2)
+        self.assertNotIn("slug", json_out.getvalue())
+        self.assertIn("owner policy approval", json_out.getvalue().lower())
+
+        with mock.patch.object(cr, "run_readonly_json", return_value=snap):
+            text_out = io.StringIO()
+            with contextlib.redirect_stdout(text_out):
+                code = cr.main([])
+        self.assertEqual(code, 0)
+        text = text_out.getvalue()
+        self.assertIn("target_class=local_loopback", text)
+        self.assertIn("ready_count=2", text)
+        self.assertNotIn("127.0.0.1", text)
+        self.assertNotIn("slug", text.lower())
+
+    def test_warn_and_fail_states(self) -> None:
+        warn_snap = _make_snapshot(
+            alpha_active=False,
+            orgs={
+                "active_count": 3,
+                "ready_count": 2,
+                "incomplete_count": 1,
+                "entry_enabled_count": 3,
+                "a2_enabled_count": 2,
+                "populated_count": 2,
+                "with_leader_count": 3,
+                "with_staff_count": 2,
+            },
+            active_students=0,
+            inst_emails=0,
+        )
+        checks = {c["name"]: c for c in cr.evaluate_checks(warn_snap)}
+        self.assertEqual(checks["closed_alpha"]["status"], "WARN")
+        self.assertEqual(checks["active_organizations"]["status"], "WARN")
+        self.assertEqual(checks["students"]["status"], "WARN")
+
+        fail_snap = _make_snapshot(
+            admit_trigger=False,
+            approved_basis=False,
+            active_keys=0,
+            admission_rows=0,
+            admin_count=0,
+            orgs={
+                "active_count": 0,
+                "ready_count": 0,
+                "incomplete_count": 0,
+                "entry_enabled_count": 0,
+                "a2_enabled_count": 0,
+                "populated_count": 0,
+                "with_leader_count": 0,
+                "with_staff_count": 0,
+            },
+        )
+        with mock.patch.object(cr, "run_readonly_json", return_value=fail_snap):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cr.main(["--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["overall"], "FAIL")
+        by_name = {c["name"]: c for c in payload["checks"]}
+        self.assertEqual(by_name["migrations"]["status"], "FAIL")
+        self.assertEqual(by_name["signing_keys"]["status"], "FAIL")
+        self.assertEqual(by_name["closed_alpha"]["status"], "FAIL")
+        self.assertEqual(by_name["platform_admins"]["status"], "FAIL")
+        self.assertEqual(by_name["active_organizations"]["status"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()
