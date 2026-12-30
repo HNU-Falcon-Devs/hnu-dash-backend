@@ -18,24 +18,22 @@ insert into public.students(student_id, full_name, program_code, year_level, ins
   ('M3-HEAD-001', 'Synthetic M3 Head', 'BSIT', 3, 'm3-head@hnu.edu.ph'),
   ('M3-STU-001', 'Synthetic M3 Student', 'BSIT', 1, null);
 
--- 1. Admission registries and receipt table remain empty on migration and strictly private.
-select has_table('offline_b1_private', 'organization_admission_receipts',
-  'private organization admission receipt table exists');
+-- 1. Existing private admission registries remain empty on migration and strictly private;
+-- no extra receipt table is introduced.
+select hasnt_table('offline_b1_private', 'organization_admission_receipts',
+  'no extra persistent organization_admission_receipts table exists');
 select is((select count(*) from offline_b1_private.entry_enabled_organizations), 0::bigint,
   'entry admission registry starts empty');
 select is((select count(*) from offline_b1_private.a2_enabled_organizations), 0::bigint,
   'a2 admission registry starts empty');
-select is((select count(*) from offline_b1_private.organization_admission_receipts), 0::bigint,
-  'organization admission receipts start empty');
 select ok(
-  not has_table_privilege('anon', 'offline_b1_private.organization_admission_receipts', 'SELECT,INSERT,UPDATE,DELETE')
-  and not has_table_privilege('authenticated', 'offline_b1_private.organization_admission_receipts', 'SELECT,INSERT,UPDATE,DELETE')
-  and not has_table_privilege('service_role', 'offline_b1_private.organization_admission_receipts', 'SELECT,INSERT,UPDATE,DELETE'),
-  'organization_admission_receipts denied to anon, authenticated, and service_role');
-select ok(
-  not has_table_privilege('authenticated', 'offline_b1_private.entry_enabled_organizations', 'SELECT,INSERT,UPDATE,DELETE')
-  and not has_table_privilege('authenticated', 'offline_b1_private.a2_enabled_organizations', 'SELECT,INSERT,UPDATE,DELETE'),
-  'existing private admission registries remain closed to authenticated');
+  not has_table_privilege('anon', 'offline_b1_private.entry_enabled_organizations', 'SELECT,INSERT,UPDATE,DELETE')
+  and not has_table_privilege('authenticated', 'offline_b1_private.entry_enabled_organizations', 'SELECT,INSERT,UPDATE,DELETE')
+  and not has_table_privilege('service_role', 'offline_b1_private.entry_enabled_organizations', 'SELECT,INSERT,UPDATE,DELETE')
+  and not has_table_privilege('anon', 'offline_b1_private.a2_enabled_organizations', 'SELECT,INSERT,UPDATE,DELETE')
+  and not has_table_privilege('authenticated', 'offline_b1_private.a2_enabled_organizations', 'SELECT,INSERT,UPDATE,DELETE')
+  and not has_table_privilege('service_role', 'offline_b1_private.a2_enabled_organizations', 'SELECT,INSERT,UPDATE,DELETE'),
+  'existing private admission registries remain closed to anon, authenticated, and service_role');
 select ok(
   not has_function_privilege('anon', 'offline_b1_private.admit_admin_created_organization()', 'EXECUTE')
   and not has_function_privilege('authenticated', 'offline_b1_private.admit_admin_created_organization()', 'EXECUTE')
@@ -59,10 +57,42 @@ select is((select count(*) from offline_b1_private.entry_enabled_organizations w
   'direct postgres fixture insert does not auto-admit Entry');
 select is((select count(*) from offline_b1_private.a2_enabled_organizations where organization_id = 'a3100000-0000-4000-8000-000000000001'), 0::bigint,
   'direct postgres fixture insert does not auto-admit A2');
-select is((select count(*) from offline_b1_private.organization_admission_receipts where organization_id = 'a3100000-0000-4000-8000-000000000001'), 0::bigint,
-  'direct postgres fixture insert writes no admission receipt');
 
--- 4. Ordinary Platform Admin creation atomically admits Entry + A2 and records server attribution receipt.
+-- 4. Forced admission write failure rolls back the entire organization insert and prior registry write atomically.
+create function offline_b1_private._m3_test_fail_a2_admission()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  raise exception 'Injected a2 admission write failure' using errcode = 'P0001';
+end;
+$$;
+create trigger _m3_test_fail_a2_admission
+  before insert on offline_b1_private.a2_enabled_organizations
+  for each row execute function offline_b1_private._m3_test_fail_a2_admission();
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'a3000000-0000-4000-8000-000000000001', true);
+select throws_ok(
+  $t$insert into public.organizations(slug, name) values ('m3-failed-admission-org', 'Failed Admission Org')$t$,
+  'P0001',
+  'Injected a2 admission write failure',
+  'forced a2 admission write failure aborts organization creation'
+);
+reset role;
+
+drop trigger _m3_test_fail_a2_admission on offline_b1_private.a2_enabled_organizations;
+drop function offline_b1_private._m3_test_fail_a2_admission();
+
+select is((select count(*) from public.organizations where slug = 'm3-failed-admission-org'), 0::bigint,
+  'failed admission write rolled back public.organizations row');
+select is((select count(*) from offline_b1_private.entry_enabled_organizations), 0::bigint,
+  'failed a2 admission write rolled back earlier entry_enabled_organizations write');
+select is((select count(*) from offline_b1_private.a2_enabled_organizations), 0::bigint,
+  'failed a2 admission write left zero a2_enabled_organizations rows');
+
+-- 5. Ordinary Platform Admin creation atomically admits Entry + A2 with server-generated timestamp.
 set local role authenticated;
 select set_config('request.jwt.claim.sub', 'a3000000-0000-4000-8000-000000000001', true);
 
@@ -85,7 +115,7 @@ select throws_ok($t$insert into public.organizations(slug, name) values ('m3-adm
 select throws_ok($t$insert into public.organizations(slug, name) values ('INVALID_SLUG!', 'Invalid Slug Org')$t$, '23514', null,
   'invalid slug rejected');
 
--- 5. Rollback atomicity: aborted transaction/savepoint leaves zero org, admission, or receipt rows.
+-- 6. Explicit rollback atomicity: rolled-back transaction/savepoint leaves zero org or admission rows.
 savepoint sp_rollback_org;
 with rolled as (
   insert into public.organizations(slug, name)
@@ -104,35 +134,19 @@ select is((select count(*) from offline_b1_private.entry_enabled_organizations w
   'entry_enabled_organizations contains admitted org');
 select is((select count(*) from offline_b1_private.a2_enabled_organizations where organization_id = current_setting('m3.org_id')::uuid), 1::bigint,
   'a2_enabled_organizations contains admitted org');
-select is((select count(*) from offline_b1_private.organization_admission_receipts where organization_id = current_setting('m3.org_id')::uuid), 1::bigint,
-  'organization_admission_receipts contains one attribution receipt');
 select is((select count(*) from offline_b1_private.entry_enabled_organizations), 1::bigint,
   'rolled-back and rejected inserts left no stray entry admissions');
 select is((select count(*) from offline_b1_private.a2_enabled_organizations), 1::bigint,
   'rolled-back and rejected inserts left no stray a2 admissions');
-select is((select count(*) from offline_b1_private.organization_admission_receipts), 1::bigint,
-  'rolled-back and rejected inserts left no stray admission receipts');
 select is((select count(*) from offline_b1_private.a4_enabled_organizations), 0::bigint,
   'a4_enabled_organizations remains untouched (out of scope)');
-
-select is(
-  (select r.admitted_by::text from offline_b1_private.organization_admission_receipts r where r.organization_id = current_setting('m3.org_id')::uuid),
-  'a3000000-0000-4000-8000-000000000001',
-  'admission receipt attributes authenticated Platform Admin');
 select ok(
-  (select r.admitted_at = e.enabled_at and isfinite(r.admitted_at)
-   from offline_b1_private.organization_admission_receipts r
-   join offline_b1_private.entry_enabled_organizations e on e.organization_id = r.organization_id
-   where r.organization_id = current_setting('m3.org_id')::uuid),
-  'server-generated admission timestamp matches entry registry');
+  (select isfinite(e.enabled_at)
+   from offline_b1_private.entry_enabled_organizations e
+   where e.organization_id = current_setting('m3.org_id')::uuid),
+  'server-generated entry admission timestamp is finite');
 
--- Receipt table is append-only immutable.
-select throws_ok($t$update offline_b1_private.organization_admission_receipts set admitted_by = 'a3000000-0000-4000-8000-000000000002'$t$, '42501', null,
-  'organization_admission_receipts blocks update');
-select throws_ok($t$delete from offline_b1_private.organization_admission_receipts$t$, '42501', null,
-  'organization_admission_receipts blocks delete');
-
--- 6. Population gate remains enforced; after legitimate population config, Head creates A2 event normally.
+-- 7. Population gate remains enforced; after legitimate population config, Head creates A2 event normally.
 insert into public.organization_memberships(organization_id, user_id, role, granted_by) values
   (current_setting('m3.org_id')::uuid, 'a3000000-0000-4000-8000-000000000002', 'leader', 'a3000000-0000-4000-8000-000000000001'),
   ('a3100000-0000-4000-8000-000000000001', 'a3000000-0000-4000-8000-000000000002', 'leader', 'a3000000-0000-4000-8000-000000000001');
@@ -198,7 +212,7 @@ select is(
   'OPEN',
   'Head opens frozen event in Admin-created org');
 
--- 7. Removing registry row still revokes new creation while preserving existing event & immutable receipt.
+-- 8. Removing registry row still revokes new creation while preserving existing event reads.
 reset role;
 delete from offline_b1_private.a2_enabled_organizations where organization_id = current_setting('m3.org_id')::uuid;
 set local role authenticated;
