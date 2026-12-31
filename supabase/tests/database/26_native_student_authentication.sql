@@ -1,9 +1,10 @@
--- DASH-AUTH-IMPLEMENTATION-001 (Corrective Revision R1):
+-- DASH-AUTH-IMPLEMENTATION-001 (Corrective Revision R2):
 -- Covers R1 existing-account continuity & exception process, R2 closed-alpha onboarding
 -- compatibility, R3 student-only identity enforcement, R4 idempotent retry & fencing,
--- R5 5-key/14-key contract compatibility, and R6 graduated/suspended retirement behavior.
+-- R5 5-key/14-key contract compatibility, R6 graduated/suspended retirement behavior,
+-- and AUTH-R1-01 / AUTH-R1-02 derived organization-population membership boundaries.
 begin;
-select plan(67);
+select plan(85);
 
 -- ---------------------------------------------------------------------------
 -- Fixtures: Platform Admin, SYCOMP Org + Head, Staff, 2 newly provisioned
@@ -27,7 +28,9 @@ values
   ('b1000000-0000-4000-8000-000000000021', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
    'legacy-exception@hnu.edu.ph', '$2a$10$legacyexcephash000000000000000000000000000000000000021', now(), now(), now()),
   ('b1000000-0000-4000-8000-000000000022', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
-   'uninvited-alpha@hnu.edu.ph', '$2a$10$uninvitedhash00000000000000000000000000000000000000022', now(), now(), now());
+   'uninvited-alpha@hnu.edu.ph', '$2a$10$uninvitedhash00000000000000000000000000000000000000022', now(), now(), now()),
+  ('b1000000-0000-4000-8000-000000000030', '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+   '06912399@id.hnudash.invalid', '$2a$10$foreignstudenthash000000000000000000000000000000000030', now(), now(), now());
 
 insert into auth.identities(id, provider_id, user_id, identity_data, provider, created_at, updated_at)
 values
@@ -40,9 +43,15 @@ values
 
 insert into public.platform_admins(user_id) values ('b1000000-0000-4000-8000-000000000001');
 insert into public.organizations(id, slug, name) values
-  ('b3000000-0000-4000-8000-000000000001', 'sycomp-r1', 'SYCOMP Synthetic R1');
+  ('b3000000-0000-4000-8000-000000000001', 'sycomp-r1', 'SYCOMP Synthetic R1'),
+  ('b3000000-0000-4000-8000-000000000002', 'unconfigured-org', 'Unconfigured Synthetic Org');
+insert into offline_b1_private.a2_population(organization_id, program_code, year_level) values
+  ('b3000000-0000-4000-8000-000000000001', 'BSCS', 2),
+  ('b3000000-0000-4000-8000-000000000001', 'BSCS', 3),
+  ('b3000000-0000-4000-8000-000000000001', 'BSCS', 4);
 insert into public.organization_memberships(organization_id, user_id, role, granted_by) values
   ('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000002', 'leader', 'b1000000-0000-4000-8000-000000000001'),
+  ('b3000000-0000-4000-8000-000000000002', 'b1000000-0000-4000-8000-000000000002', 'leader', 'b1000000-0000-4000-8000-000000000001'),
   ('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000003', 'staff', 'b1000000-0000-4000-8000-000000000001'),
   ('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000020', 'staff', 'b1000000-0000-4000-8000-000000000001');
 
@@ -51,7 +60,8 @@ insert into public.students(student_id, full_name, program_code, year_level, act
   ('06912335', 'Marco Reyes', 'BSCS', 2, true, null),
   ('06912340', 'Legacy Officer', 'BSCS', 4, true, 'legacy-linked@hnu.edu.ph'),
   ('06912341', 'Exception Student', 'BSIT', 3, true, null),
-  ('06912342', 'Graduated Student', 'BSCS', 4, false, null);
+  ('06912342', 'Graduated Student', 'BSCS', 4, false, null),
+  ('06912399', 'Nursing Outsider', 'BSN', 2, true, null);
 
 insert into public.profiles(user_id, student_id) values
   ('b1000000-0000-4000-8000-000000000020', '06912340');
@@ -416,6 +426,175 @@ select set_config('request.jwt.claims',
 select is(public.finalize_hnu_unlink()->>'onboarding_complete', 'false',
   'Finalizing student unlink marks onboarding incomplete until re-linked');
 select ok(not public.hnu_verified_user(), 'Unlinked student is re-gated out of operational access');
+
+-- ---------------------------------------------------------------------------
+-- 7. AUTH-R1-01 & AUTH-R1-02: Derived Organization Population Boundaries
+--    (Provisioning, Assisted Recovery, Head Staff Appointment & Invitations,
+--     Platform Admin Preservation, Non-Staff Membership, Separate Event Assignment)
+-- ---------------------------------------------------------------------------
+reset role;
+
+-- AUTH-R1-01: Org Head CANNOT provision a student outside their configured org population
+set local role service_role;
+select throws_ok(
+  $q$select public.service_register_provisioned_account_v1(
+    'b1000000-0000-4000-8000-000000000030','06912399','06912399',
+    'b1000000-0000-4000-8000-000000000002','b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'AUTH-R1-01: Org Head denied provisioning student outside org population');
+
+-- Org Head CANNOT provision in an organization with unconfigured population (fail-closed)
+select throws_ok(
+  $q$select public.service_register_provisioned_account_v1(
+    'b1000000-0000-4000-8000-000000000030','06912399','06912399',
+    'b1000000-0000-4000-8000-000000000002','b3000000-0000-4000-8000-000000000002')$q$,
+  '42501', null, 'AUTH-R1-01: Org Head denied provisioning when org population is unconfigured');
+
+-- Platform Admin retains global provisioning authority across any active masterlist student
+select is(
+  public.service_register_provisioned_account_v1(
+    'b1000000-0000-4000-8000-000000000030', '06912399', '06912399',
+    'b1000000-0000-4000-8000-000000000001', null)->>'registered',
+  'true',
+  'AUTH-R1-01: Platform Admin retains global student provisioning authority');
+reset role;
+
+-- Complete onboarding for BOTH Marco (06912335, in SYCOMP BSCS-2) and Nursing Outsider (06912399, BSN-2)
+update auth.users
+   set encrypted_password = '$2a$10$rotatedforeignhash000000000000000000000000000000000030',
+       email = 'nursing.outsider@hnu.edu.ph'
+ where id = 'b1000000-0000-4000-8000-000000000030';
+update auth.users set email = 'marco.reyes@hnu.edu.ph'
+ where id = 'b1000000-0000-4000-8000-000000000011';
+insert into auth.identities(id, provider_id, user_id, identity_data, provider, created_at, updated_at) values
+  ('b2000000-0000-4000-8000-000000000095', 'g-sub-marco-hnu', 'b1000000-0000-4000-8000-000000000011',
+   '{"sub":"g-sub-marco-hnu","email":"marco.reyes@hnu.edu.ph","email_verified":true}', 'google', now(), now()),
+  ('b2000000-0000-4000-8000-000000000096', 'g-sub-nursing-hnu', 'b1000000-0000-4000-8000-000000000030',
+   '{"sub":"g-sub-nursing-hnu","email":"nursing.outsider@hnu.edu.ph","email_verified":true}', 'google', now(), now());
+insert into auth.sessions(id, user_id, created_at, updated_at) values
+  ('b4000000-0000-4000-8000-000000000096', 'b1000000-0000-4000-8000-000000000030', now(), now());
+insert into auth.mfa_amr_claims(id, session_id, authentication_method, created_at, updated_at) values
+  (gen_random_uuid(), 'b4000000-0000-4000-8000-000000000096', 'oauth', now(), now());
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select is(public.sync_hnu_identity_link()->>'onboarding_complete', 'true', 'Marco completes onboarding');
+-- Membership alone grants ZERO Staff privileges!
+select is(jsonb_array_length(public.my_account_identity()->'organization_roles'), 0,
+  'AUTH-R1-02: Derived org population membership alone grants zero Staff roles');
+select is((public.list_assigned_events_v2()->>'total')::int, 0,
+  'AUTH-R1-02: Derived org member without Staff role has zero assigned events');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000030', true);
+select is(public.confirm_password_rotated_v1()->>'rotated', 'true', 'Nursing student rotates password');
+select is(public.sync_hnu_identity_link()->>'onboarding_complete', 'true', 'Nursing student completes onboarding');
+reset role;
+
+-- AUTH-R1-01: Org Head assisted recovery denied for student outside org population
+update auth.users
+   set encrypted_password = '$2a$10$csprngforeignhash000000000000000000000000000000000030'
+ where id = 'b1000000-0000-4000-8000-000000000030';
+set local role service_role;
+select throws_ok(
+  $q$select public.service_initiate_assisted_recovery_v1(
+    'b1000000-0000-4000-8000-000000000030',
+    'b1000000-0000-4000-8000-000000000002',
+    'b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'AUTH-R1-01: Org Head denied assisted recovery for student outside org population');
+reset role;
+
+-- AUTH-R1-02: Head Staff appointment exclusively from own org population
+insert into membership_private.signing_keys(audience, secret, signing)
+  values ('synthetic-r2', extensions.gen_random_bytes(32), true);
+insert into offline_b1_private.entry_enabled_organizations(organization_id)
+  values ('b3000000-0000-4000-8000-000000000001');
+insert into public.events(id, organization_id, title, starts_at, ends_at, state, policy_version, created_by)
+  values ('b5000000-0000-4000-8000-000000000001', 'b3000000-0000-4000-8000-000000000001',
+          'Synthetic R2 Event', now() + interval '1 day', now() + interval '2 days', 'DRAFT', 2,
+          'b1000000-0000-4000-8000-000000000002');
+insert into offline_b1_private.event_creation_receipts(event_id, creator_id, organization_id, request_id, original_payload, created_at)
+  values ('b5000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000002',
+          'b3000000-0000-4000-8000-000000000001', 'b5000000-0000-4000-8000-000000000099', '{}'::jsonb, now());
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+
+-- Head trying to appoint Nursing Outsider (BSN-2, outside SYCOMP BSCS 2-4) -> account_unavailable
+do $r2$ begin
+  perform set_config('r2.out_intent',
+    public.prepare_head_staff_assignment('b3000000-0000-4000-8000-000000000001', 'nursing.outsider@hnu.edu.ph')::text, true);
+end $r2$;
+select is(
+  public.assign_head_staff(
+    'b3000000-0000-4000-8000-000000000001', 'nursing.outsider@hnu.edu.ph',
+    (current_setting('r2.out_intent')::jsonb->>'request_id')::uuid,
+    current_setting('r2.out_intent')::jsonb->>'intent_token')->>'status',
+  'account_unavailable',
+  'AUTH-R1-02: Org Head cannot appoint Staff from outside own org population');
+
+-- Head appointing Marco (BSCS-2, inside SYCOMP population) -> assigned!
+do $r2$ begin
+  perform set_config('r2.in_intent',
+    public.prepare_head_staff_assignment('b3000000-0000-4000-8000-000000000001', 'marco.reyes@hnu.edu.ph')::text, true);
+end $r2$;
+select is(
+  public.assign_head_staff(
+    'b3000000-0000-4000-8000-000000000001', 'marco.reyes@hnu.edu.ph',
+    (current_setting('r2.in_intent')::jsonb->>'request_id')::uuid,
+    current_setting('r2.in_intent')::jsonb->>'intent_token')->>'status',
+  'assigned',
+  'AUTH-R1-02: Org Head appoints Staff from own org population');
+
+-- Separate event-specific Staff assignment preserved: Marco is Staff but has 0 assigned events until assigned
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select is((public.list_assigned_events_v2()->>'total')::int, 0,
+  'AUTH-R1-02: Org Staff role alone grants zero event access until separate event assignment');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.assign_event_staff_v2('b5000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011')->>'staff_user_id',
+  'b1000000-0000-4000-8000-000000000011',
+  'AUTH-R1-02: Separate event-specific Staff assignment succeeds for appointed org member');
+
+-- Head invitation for unconfigured org denied; Head invitation for out-of-population student fails activation
+select is(
+  public.issue_staff_invitation(
+    'b3000000-0000-4000-8000-000000000002', 'b6000000-0000-4000-8000-000000000001',
+    'nursing.outsider@hnu.edu.ph', '{}'::uuid[])->>'status',
+  'invalid_input',
+  'AUTH-R1-02: Org Head cannot issue invitation when org population is unconfigured');
+
+select is(
+  public.issue_staff_invitation(
+    'b3000000-0000-4000-8000-000000000001', 'b6000000-0000-4000-8000-000000000002',
+    'nursing.outsider@hnu.edu.ph', '{}'::uuid[])->>'status',
+  'pending',
+  'AUTH-R1-02: Head invitation issuance remains non-enumerating');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000030', true);
+select set_config('request.jwt.claims',
+  jsonb_build_object(
+    'sub', 'b1000000-0000-4000-8000-000000000030',
+    'session_id', 'b4000000-0000-4000-8000-000000000096',
+    'iat', extract(epoch from now())::bigint
+  )::text, true);
+select is((public.activate_staff_invitations()->>'failed')::int, 1,
+  'AUTH-R1-02: Head invitation activation fails closed for student outside org population');
+
+-- Deactivation still works if member leaves org population, while Head reactivation is blocked
+reset role;
+delete from offline_b1_private.a2_population
+ where organization_id = 'b3000000-0000-4000-8000-000000000001'
+   and program_code = 'BSCS' and year_level = 2;
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.update_head_staff('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011', false, 1)->>'status',
+  'updated',
+  'AUTH-R1-02: Org Head can still revoke Staff after student leaves org population');
+select is(
+  public.update_head_staff('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011', true, 2)->>'status',
+  'account_unavailable',
+  'AUTH-R1-02: Org Head cannot reactivate Staff who is no longer in org population');
 
 select * from finish();
 rollback;

@@ -396,12 +396,50 @@ begin
 end;
 $fn$;
 
+-- Derived organization membership (AUTH-R1-01 / AUTH-R1-02):
+-- Reuses the single authoritative institutional masterlist (`public.students`) and
+-- each organization's configured student population (`offline_b1_private.a2_population`).
+-- Fails closed if the organization has no configured population or the student is inactive.
+create function identity_private.student_in_org_population(
+  p_organization_id uuid,
+  p_student_id text
+)
+returns boolean language sql stable security definer set search_path = '' as $fn$
+  select p_organization_id is not null
+    and p_student_id is not null
+    and exists (
+      select 1
+        from public.students s
+        join offline_b1_private.a2_population pop
+          on pop.organization_id = p_organization_id
+         and pop.program_code = s.program_code
+         and pop.year_level = s.year_level
+       where s.student_id = p_student_id
+         and s.active
+    );
+$fn$;
+
+create function identity_private.user_in_org_population(
+  p_organization_id uuid,
+  p_user_id uuid
+)
+returns boolean language sql stable security definer set search_path = '' as $fn$
+  select p_organization_id is not null
+    and p_user_id is not null
+    and identity_private.student_in_org_population(
+      p_organization_id,
+      identity_private.resolved_student_id(p_user_id)
+    );
+$fn$;
+
 revoke all on function identity_private.unique_hnu_email(text, uuid),
   identity_private.session_fenced_ok(uuid, timestamptz),
   identity_private.resolved_hnu_email(uuid),
   identity_private.is_onboarding_eligible(uuid),
   identity_private.is_verified_account(uuid),
-  identity_private.resolved_student_id(uuid)
+  identity_private.resolved_student_id(uuid),
+  identity_private.student_in_org_population(uuid, text),
+  identity_private.user_in_org_population(uuid, uuid)
   from public, anon, authenticated, service_role;
 
 -- =============================================================================
@@ -522,6 +560,13 @@ begin
    for share;
   if v_student_name is null then
     raise exception 'Active masterlist student record required' using errcode = '22023';
+  end if;
+
+  -- AUTH-R1-01: Organization-scoped provisioning by an Organization Head (non-Platform Admin)
+  -- is strictly bounded to active students in that organization's configured population.
+  if not exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id)
+     and not identity_private.student_in_org_population(p_organization_id, v_raw_sid) then
+    raise exception 'Student is outside this organization population' using errcode = '42501';
   end if;
 
   if exists (
@@ -839,6 +884,7 @@ create function public.service_initiate_assisted_recovery_v1(
 returns jsonb language plpgsql security definer set search_path = '' as $fn$
 declare
   v_acc identity_private.account_security%rowtype;
+  v_target_sid text;
   v_new_digest text;
   v_revoked integer := 0;
   v_fence timestamptz := clock_timestamp();
@@ -858,13 +904,22 @@ begin
     raise exception 'Target provisioned account not found' using errcode = '22023';
   end if;
 
-  if not exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id)
-     and v_acc.provisioned_org_id is distinct from p_organization_id
-     and not exists (
-       select 1 from public.organization_memberships m
-        where m.organization_id = p_organization_id and m.user_id = p_target_user_id and m.active
-     ) then
-    raise exception 'Assisted recovery outside organization scope' using errcode = '42501';
+  if not exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id) then
+    select s.student_id into v_target_sid
+      from public.profiles p
+      join public.students s on s.student_id = p.student_id
+     where p.user_id = p_target_user_id
+       and s.active
+       and lower(s.student_id) = v_acc.login_identifier;
+    if not identity_private.student_in_org_population(p_organization_id, v_target_sid)
+       and not exists (
+         select 1 from public.organization_memberships m
+          where m.organization_id = p_organization_id
+            and m.user_id = p_target_user_id
+            and m.active
+       ) then
+      raise exception 'Assisted recovery outside organization scope' using errcode = '42501';
+    end if;
   end if;
 
   select encode(extensions.digest(u.encrypted_password, 'sha256'), 'hex')
@@ -2065,6 +2120,271 @@ begin
 end;
 $fn$;
 
+-- AUTH-R1-02: Enforce derived organization population membership exclusively on
+-- Organization Head Staff appointments, reactivations, and invitations while preserving
+-- Platform Admin authority, non-Staff member boundaries, and separate event assignment.
+create or replace function membership_private.matches_target(n text, t uuid)
+returns boolean language plpgsql volatile set search_path = '' as $fn$
+declare
+  v_is_managed boolean;
+begin
+  if n is null or t is null then return false; end if;
+  select exists (select 1 from identity_private.account_security s where s.user_id = t)
+    into v_is_managed;
+  if v_is_managed then
+    return identity_private.is_verified_account(t)
+      and identity_private.resolved_hnu_email(t) = n
+      and identity_private.unique_hnu_email(n, t);
+  end if;
+  return (
+    select count(*) = 1 and coalesce(bool_and(u.id = t and u.email_confirmed_at is not null
+      and lower(coalesce(u.email, '')) ~ '^[^@[:space:]]+@hnu[.]edu[.]ph$'), false)
+    from auth.users u where membership_private.normalized(u.email) = n
+  );
+end;
+$fn$;
+
+create or replace function public.assign_head_staff(
+  p_organization_id uuid, p_email text, p_request_id uuid, p_intent_token text
+)
+returns jsonb language plpgsql volatile security definer set search_path = ''
+set statement_timeout = '2s' set lock_timeout = '250ms' as $fn$
+declare
+  a uuid; rev bigint; n text; fields text[]; k membership_private.signing_keys%rowtype;
+  i bigint; e bigint; p bigint; token_rev bigint; at_time timestamptz; retry integer; s text;
+  receipt membership_private.operation_audit%rowtype; rid uuid; t uuid; matches bigint;
+  m public.organization_memberships%rowtype; snap jsonb;
+begin
+  a := membership_private.require_head();
+  perform membership_private.lock_rate(a);
+  rev := membership_private.lock_head(a, p_organization_id);
+  n := membership_private.valid_email(p_email);
+  if n is null or p_request_id is null or p_intent_token is null or octet_length(p_intent_token) > 512
+    or p_intent_token collate "C" !~ '^v2[.][a-zA-Z0-9_-]{1,64}[.][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.][0-9]{1,12}[.][0-9]{1,12}[.][0-9]{1,12}[.][0-9]{1,18}[.][0-9a-f]{64}$' then
+    s := 'invalid_input';
+  else
+    fields := string_to_array(p_intent_token, '.');
+    i := fields[5]::bigint; e := fields[6]::bigint; p := fields[7]::bigint; token_rev := fields[8]::bigint;
+    select * into k from membership_private.signing_keys where key_id = fields[3]::uuid for share nowait;
+    if not found or k.audience <> fields[2] or (not k.signing and clock_timestamp() >= k.verify_until)
+       or e <> i + 300 or p <> i + 2592000 or i > extract(epoch from clock_timestamp()) then
+      s := 'invalid_input';
+    elsif fields[4]::uuid <> p_request_id or token_rev <> rev or
+       not membership_private.blinded_equal(decode(fields[9], 'hex'),
+        extensions.hmac(membership_private.head_canonical(a, p_request_id, p_organization_id, n,
+          k.key_id, k.audience, i, e, p, rev), k.secret, 'sha256')) then
+      s := 'request_mismatch';
+    elsif extract(epoch from clock_timestamp()) >= p then s := 'request_expired';
+    else
+      select * into receipt from membership_private.operation_audit
+        where actor_uid = a and request_id = p_request_id;
+      if found then
+        if receipt.operation <> 'head_assign' then return membership_private.result('request_mismatch'); end if;
+        rev := membership_private.lock_head(a, p_organization_id);
+        if rev <> token_rev then raise exception 'Forbidden' using errcode = '42501'; end if;
+        if extract(epoch from clock_timestamp()) >= p then return membership_private.result('request_expired'); end if;
+        return membership_private.result(receipt.outcome, receipt.membership, true);
+      elsif extract(epoch from clock_timestamp()) >= e then s := 'request_expired';
+      else rid := p_request_id;
+      end if;
+    end if;
+  end if;
+  at_time := clock_timestamp(); retry := membership_private.budget(a, at_time);
+  if retry > 0 then
+    if s = 'request_expired' then return membership_private.result(s); end if;
+    return membership_private.result('rate_limited', null, false, retry);
+  end if;
+  if s is not null then
+    perform membership_private.record_attempt(a, at_time, 'head_assign', null, p_organization_id, 'staff', s, true, null, null);
+    return membership_private.result(s);
+  end if;
+  if extract(epoch from clock_timestamp()) >= e then
+    perform membership_private.record_attempt(a, at_time, 'head_assign', null, p_organization_id, 'staff', 'request_expired', true, null, null);
+    return membership_private.result('request_expired');
+  end if;
+  begin
+    select count(distinct x.uid), min(x.uid::text)::uuid into matches, t
+      from (
+        select u.id as uid from auth.users u where membership_private.normalized(u.email) = n
+        union
+        select ii.user_id as uid from identity_private.institutional_identities ii where ii.hnu_email = n
+      ) x;
+    if matches <> 1 then t := null; end if;
+    if t = a then raise exception 'Forbidden' using errcode = '42501'; end if;
+    if t is not null then
+      perform 1 from auth.users u where u.id = t for share nowait;
+    end if;
+    if membership_private.lock_head(a, p_organization_id) <> rev then
+      raise exception 'Forbidden' using errcode = '42501';
+    end if;
+    if t is null
+       or not membership_private.matches_target(n, t)
+       or not identity_private.user_in_org_population(p_organization_id, t) then
+      s := 'account_unavailable';
+    else
+      insert into public.organization_memberships(organization_id, user_id, role, granted_by)
+        values(p_organization_id, t, 'staff', a) on conflict (organization_id, user_id) do nothing returning * into m;
+      if found then s := 'assigned';
+      else
+        select * into strict m from public.organization_memberships
+          where organization_id = p_organization_id and user_id = t for update nowait;
+        if m.role <> 'staff' then s := 'membership_unavailable';
+        else s := 'already_member'; snap := membership_private.snapshot(m);
+        end if;
+      end if;
+      if s = 'assigned' then snap := membership_private.snapshot(m); end if;
+      if not membership_private.matches_target(n, t)
+         or not identity_private.user_in_org_population(p_organization_id, t) then
+        raise exception 'Account unavailable' using errcode = 'PZ001';
+      end if;
+    end if;
+  exception when sqlstate 'PZ001' then s := 'account_unavailable'; snap := null;
+            when lock_not_available or deadlock_detected then s := 'busy'; snap := null;
+  end;
+  if s in ('busy', 'account_unavailable') then perform membership_private.lock_head(a, p_organization_id); end if;
+  perform membership_private.record_attempt(a, at_time, 'head_assign', rid, p_organization_id, 'staff', s, true, snap, null);
+  return membership_private.result(s, snap);
+exception when lock_not_available or deadlock_detected then return membership_private.result('busy');
+end;
+$fn$;
+
+create or replace function public.update_head_staff(
+  p_organization_id uuid, p_user_id uuid, p_active boolean, p_expected_revision bigint
+)
+returns jsonb language plpgsql volatile security definer set search_path = ''
+set statement_timeout = '2s' set lock_timeout = '250ms' as $fn$
+declare
+  a uuid; rev bigint; initial_m public.organization_memberships%rowtype;
+  m public.organization_memberships%rowtype; exempt boolean; at_time timestamptz;
+  retry integer; s text; n text; snap jsonb; prior jsonb;
+begin
+  a := membership_private.require_head();
+  perform membership_private.lock_rate(a);
+  rev := membership_private.lock_head(a, p_organization_id);
+  if p_user_id = a then raise exception 'Forbidden' using errcode = '42501'; end if;
+  select * into initial_m from public.organization_memberships
+    where organization_id = p_organization_id and user_id = p_user_id;
+  exempt := found and initial_m.role = 'staff' and p_active is false;
+  at_time := clock_timestamp();
+  if not exempt then
+    retry := membership_private.budget(a, at_time);
+    if retry > 0 then return membership_private.result('rate_limited', null, false, retry); end if;
+  end if;
+  if p_user_id is null or p_active is null or p_expected_revision is null or p_expected_revision <= 0 then
+    s := 'invalid_input';
+  else
+    begin
+      if p_active and initial_m.role = 'staff' and not initial_m.active
+         and initial_m.revision = p_expected_revision then
+        select coalesce(identity_private.resolved_hnu_email(u.id), membership_private.valid_email(u.email))
+          into n from auth.users u where u.id = p_user_id;
+        perform 1 from auth.users u where u.id = p_user_id for share nowait;
+      end if;
+      if membership_private.lock_head(a, p_organization_id) <> rev then
+        raise exception 'Forbidden' using errcode = '42501';
+      end if;
+      select * into m from public.organization_memberships
+        where organization_id = p_organization_id and user_id = p_user_id for update nowait;
+      if not found or m.role <> 'staff' then s := 'membership_unavailable';
+      elsif m.revision <> p_expected_revision or m.revision <> initial_m.revision
+        or m.active <> initial_m.active or m.role <> initial_m.role then
+        s := 'state_conflict'; snap := membership_private.snapshot(m);
+      elsif m.active = p_active then s := 'unchanged'; snap := membership_private.snapshot(m);
+      elsif p_active and (
+        n is null
+        or not membership_private.matches_target(n, p_user_id)
+        or not identity_private.user_in_org_population(p_organization_id, p_user_id)
+      ) then
+        s := 'account_unavailable';
+      else
+        prior := membership_private.snapshot(m);
+        update public.organization_memberships set active = p_active, revision = revision + 1
+          where organization_id = p_organization_id and user_id = p_user_id
+            and revision = p_expected_revision returning * into strict m;
+        snap := membership_private.snapshot(m); s := 'updated';
+        if p_active and (
+          not membership_private.matches_target(n, p_user_id)
+          or not identity_private.user_in_org_population(p_organization_id, p_user_id)
+        ) then
+          raise exception 'Account unavailable' using errcode = 'PZ001';
+        end if;
+      end if;
+    exception when sqlstate 'PZ001' then s := 'account_unavailable'; snap := null; prior := null;
+              when lock_not_available or deadlock_detected then s := 'busy'; snap := null; prior := null;
+    end;
+  end if;
+  if s in ('busy', 'account_unavailable') then perform membership_private.lock_head(a, p_organization_id); end if;
+  if not exempt or s = 'updated' then
+    perform membership_private.record_attempt(a, at_time, 'head_update', null, p_organization_id, 'staff', s, not exempt, snap, prior);
+  else perform membership_private.coarse(a, false, at_time); end if;
+  return membership_private.result(s, snap);
+exception when lock_not_available or deadlock_detected then return membership_private.result('busy');
+end;
+$fn$;
+
+create or replace function public.issue_staff_invitation(
+  p_organization_id uuid, p_request_id uuid, p_email text, p_event_ids uuid[] default '{}'
+)
+returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '250ms' as $fn$
+declare
+  actor uuid := auth.uid();
+  rev bigint := membership_private.invite_scope(p_organization_id);
+  addr text := membership_private.valid_email(p_email);
+  ids uuid[];
+  i membership_private.staff_invitations;
+  ts timestamptz;
+  retry integer;
+  outcome text;
+begin
+  if addr is null or p_request_id is null or p_event_ids is null or cardinality(p_event_ids) > 32
+     or array_ndims(p_event_ids) > 1 then
+    raise invalid_parameter_value using message = 'Invalid invitation';
+  end if;
+  ids := array(select distinct x from unnest(p_event_ids) x where x is not null order by x);
+  if cardinality(ids) <> cardinality(p_event_ids)
+     or identity_private.resolved_hnu_email(actor) = addr
+     or exists (select from auth.users u where u.id = actor and membership_private.normalized(u.email) = addr) then
+    raise invalid_parameter_value using message = 'Invalid invitation';
+  end if;
+
+  perform membership_private.lock_rate(actor);
+  select * into i from membership_private.staff_invitations
+    where issuer = actor and request_id = p_request_id for update;
+  if found then
+    if i.organization_id <> p_organization_id or i.head_revision is distinct from rev
+       or i.event_ids <> ids or (i.email is not null and i.email <> addr) then
+      return jsonb_build_object('status', 'request_mismatch');
+    end if;
+    if i.email is null then
+      return jsonb_build_object('status', 'request_not_replayable');
+    end if;
+    return membership_private.invite_view(i);
+  end if;
+  ts := clock_timestamp();
+  retry := membership_private.budget(actor, ts);
+  if retry > 0 then return jsonb_build_object('status', 'rate_limited', 'retry_after_seconds', retry); end if;
+  if (rev is not null and not exists (
+       select 1 from offline_b1_private.a2_population pop where pop.organization_id = p_organization_id
+     ))
+     or not membership_private.lock_invite_events(p_organization_id, ids) then
+    outcome := 'invalid_input';
+  else
+    update membership_private.staff_invitations set status = 'expired', email = null, resolved_at = expires_at
+      where organization_id = p_organization_id and email = addr and status = 'pending' and expires_at <= clock_timestamp();
+    ts := clock_timestamp();
+    insert into membership_private.staff_invitations
+      (organization_id, issuer, head_revision, request_id, email, event_ids, issued_at, expires_at)
+      values (p_organization_id, actor, rev, p_request_id, addr, ids, ts, ts + interval '336 hours')
+      on conflict do nothing returning * into i;
+    outcome := case when found then 'issued' else 'pending_conflict' end;
+  end if;
+  perform membership_private.record_attempt(actor, ts, 'invite', null, p_organization_id, 'staff',
+    outcome, true, null, null);
+  if outcome = 'issued' then return membership_private.invite_view(i); end if;
+  return jsonb_build_object('status', outcome);
+end;
+$fn$;
+
 create or replace function public.activate_staff_invitations()
 returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '250ms' as $fn$
 declare
@@ -2089,7 +2409,9 @@ begin
   loop
     problem := null;
     if i.expires_at > clock_timestamp() then
-      if i.issuer = target or not membership_private.lock_invite_events(i.organization_id, i.event_ids) then
+      if i.issuer = target
+         or (i.head_revision is not null and not identity_private.user_in_org_population(i.organization_id, target))
+         or not membership_private.lock_invite_events(i.organization_id, i.event_ids) then
         problem := 'ineligible';
       elsif not membership_private.lock_invite_issuer(i) then
         problem := 'authority_lost';
@@ -2106,6 +2428,9 @@ begin
               and a.revoked_at is null and not (a.id = any(assignments))) then
             raise sqlstate 'PZ003';
           end if;
+          if i.head_revision is not null and not identity_private.user_in_org_population(i.organization_id, target) then
+            raise sqlstate 'PZ004';
+          end if;
           if not membership_private.google_target(target, addr) then
             raise insufficient_privilege using message = 'Verified Google session required';
           end if;
@@ -2113,6 +2438,7 @@ begin
           if ts >= i.expires_at then raise sqlstate 'PZ002'; end if;
         exception
           when unique_violation or sqlstate 'PZ003' then problem := 'conflict';
+          when sqlstate 'PZ004' then problem := 'ineligible';
           when sqlstate 'PZ002' then problem := 'expired';
         end;
         if problem is null then

@@ -104,7 +104,15 @@ def hold_assignment(assignment):
 
 def runtime():
     b2.actors()
-    sql(f"insert into offline_b1_private.entry_enabled_organizations(organization_id) values('{b2.ORG}');")
+    sql(f"""
+insert into offline_b1_private.entry_enabled_organizations(organization_id) values('{b2.ORG}');
+insert into offline_b1_private.a2_population(organization_id,program_code,year_level) values('{b2.ORG}','BSIT',1);
+insert into public.students(student_id,full_name,program_code,year_level,active,institutional_email)
+select 'A1B-R1-STAFF','A1b Staff Student','BSIT',1,true,u.email from auth.users u where u.id='{b2.STAFF}'
+on conflict (student_id) do nothing;
+insert into public.profiles(user_id,student_id) values('{b2.STAFF}','A1B-R1-STAFF')
+on conflict (user_id) do nothing;
+""")
     b2.fixture(11)
     sql(f"""
 select set_config('request.jwt.claim.sub','{b2.ADMIN}',false);

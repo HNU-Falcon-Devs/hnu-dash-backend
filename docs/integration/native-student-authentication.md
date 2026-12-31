@@ -1,4 +1,4 @@
-# Native Supabase Student Authentication Contract (`DASH-AUTH-IMPLEMENTATION-001` — R1)
+# Native Supabase Student Authentication Contract (`DASH-AUTH-IMPLEMENTATION-001` — R2)
 
 Authoritative Backend authentication, onboarding, existing-account transition, lifecycle, and consumer-compatibility contract for HNU DASH using native Supabase Auth (GoTrue).
 
@@ -14,9 +14,14 @@ Authoritative Backend authentication, onboarding, existing-account transition, l
 
 > **Server-side provisioning caveat:** `POST /auth/v1/admin/users` bypasses `before_user_created` hooks in GoTrue v2.197.0. Server-side provisioning handlers must explicitly validate identifier formats, domain policy (`<student_id>@id.hnudash.invalid` or verified `@hnu.edu.ph`), rate limits, and authorization via `can_authorize_account_provisioning_v1` / `service_register_provisioned_account_v1`.
 
-## 2. Student-Only Identity & Two-Method Login Policy (R3)
+## 2. Student-Only Identity, Derived Organization Membership & Two-Method Login Policy (R3 / AUTH-R1-01 / AUTH-R1-02)
 
-- **Every DASH account represents an actual student** bound to an active `public.students` masterlist row. Organization Heads and Staff are students holding explicit `public.organization_memberships` roles. There are no advisers, teachers, HNU employees, or `non_student_officer` accounts.
+- **One authoritative institutional student masterlist (`public.students`):** Every DASH account represents an actual student bound to an active `public.students` row. Organization Heads and Staff are students holding explicit `public.organization_memberships` roles. No additional roster, CSV import, account type, or application role is introduced.
+- **Derived organization membership (`offline_b1_private.a2_population`):** An organization's student members are derived directly from active `public.students` rows matching the organization's configured `(program_code, year_level)` pairs in `offline_b1_private.a2_population` (`identity_private.student_in_org_population` / `identity_private.user_in_org_population`).
+  - **Organization-scoped provisioning & assisted recovery (AUTH-R1-01):** An Organization Head (non-Platform Admin) may provision (`service_register_provisioned_account_v1`) or initiate assisted recovery (`service_initiate_assisted_recovery_v1`) exclusively for students in their own organization's configured population (or active org members for recovery). Unconfigured populations fail closed (`42501`).
+  - **Organization Head Staff appointment, reactivation & invitations (AUTH-R1-02):** `assign_head_staff`, `update_head_staff(p_active = true)`, `issue_staff_invitation`, and Head-issued `activate_staff_invitations` enforce that the target is a verified student member of that organization's configured population. Head deactivation (`update_head_staff(p_active = false)`) always remains allowed so former members can be revoked.
+  - **Platform Admin authority preserved:** Platform Admins retain global authority across provisioning, assisted recovery, `assign_verified_org_member`, `update_org_member`, Platform Admin-issued invitations, and `set_organization_population_v2`.
+  - **Membership != Staff != Event Assignment:** Derived organization membership alone grants zero Staff privileges; organization Staff appointment alone grants zero event scanning access until explicitly assigned per event via `assign_event_staff` / `assign_event_staff_v2`.
 - **Exactly two user-facing login methods:**
   1. **Student ID + DASH password** (resolved server-side via `service_resolve_login_email_v1` with generic credential error responses).
   2. **Continue with Google** (using the student's previously linked and verified `@hnu.edu.ph` account via standard GoTrue PKCE OAuth).

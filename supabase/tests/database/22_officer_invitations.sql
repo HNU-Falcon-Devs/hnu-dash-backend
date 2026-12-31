@@ -30,6 +30,13 @@ insert into auth.mfa_amr_claims(id,session_id,authentication_method,created_at,u
 insert into public.platform_admins(user_id) values(pg_temp.id(1));
 insert into public.organizations(id,slug,name) values
   (pg_temp.id(50),'invites-one','Synthetic One'),(pg_temp.id(51),'invites-two','Synthetic Two');
+insert into offline_b1_private.a2_population(organization_id,program_code,year_level)
+  values(pg_temp.id(50),'BSCS',3);
+insert into public.students(student_id,full_name,program_code,year_level,active,institutional_email)
+  values('INV-0003','Invite Student Three','BSCS',3,true,pg_temp.mail(3)),
+        ('INV-0005','Invite Student Five','BSCS',3,true,pg_temp.mail(5));
+insert into public.profiles(user_id,student_id)
+  values(pg_temp.id(3),'INV-0003'),(pg_temp.id(5),'INV-0005');
 insert into public.organization_memberships(organization_id,user_id,role,granted_by)
   values(pg_temp.id(50),pg_temp.id(2),'leader',pg_temp.id(1));
 insert into public.events(id,organization_id,created_by,title,starts_at,ends_at,policy_version)
@@ -104,8 +111,8 @@ select is((select count(*)::int from public.event_staff where staff_user_id=pg_t
 select ok(exists(select from membership_private.operation_audit where actor_uid=pg_temp.id(2)
   and target_uid=pg_temp.id(3) and operation='head_assign' and outcome='assigned'
   and membership->>'revision'='1'),'existing audit snapshot');
-select ok(not exists(select from public.profiles where user_id=pg_temp.id(3))
-  and not public.is_platform_admin(),'no personal association or admin grant');
+select ok((select student_id from public.profiles where user_id=pg_temp.id(3))='INV-0003'
+  and not public.is_platform_admin(),'existing student binding preserved and no admin grant');
 update identity_private.admission set alpha_owner=null;
 -- A cleared address cannot authenticate even an exact retry. Return no prior
 -- outcome or details for either input. Keep issuer, tenure and event set fixed.
