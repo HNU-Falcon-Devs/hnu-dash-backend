@@ -432,10 +432,13 @@ returns boolean language sql stable security definer set search_path = '' as $fn
     );
 $fn$;
 
--- Authoritative per-organization officer eligibility check (AUTH-R2-02):
--- Once an organization has a configured student population, a student who leaves
--- that population loses officer eligibility in that organization while retaining
--- their otherwise eligible DASH account and all historical attendance/audit records.
+-- Authoritative per-organization officer eligibility check (AUTH-R2-02 / AUTH-R3):
+-- Managed student accounts ALWAYS require current membership in the organization's
+-- configured a2_population (including failing closed on an empty population).
+-- Pre-migration un-transitioned accounts with a resolved student_id require current
+-- population membership whenever a2_population is configured. Students who leave an
+-- organization lose officer eligibility there while retaining their eligible DASH
+-- account and all historical attendance, frozen rosters, and audit attribution.
 create function identity_private.is_org_officer_eligible(
   p_organization_id uuid,
   p_user_id uuid
@@ -448,11 +451,12 @@ begin
   if not identity_private.is_verified_account(p_user_id) then
     return false;
   end if;
-  if exists (select 1 from offline_b1_private.a2_population pop where pop.organization_id = p_organization_id) then
-    if exists (select 1 from identity_private.account_security s where s.user_id = p_user_id)
-       or identity_private.resolved_student_id(p_user_id) is not null then
-      return identity_private.user_in_org_population(p_organization_id, p_user_id);
-    end if;
+  if exists (select 1 from identity_private.account_security s where s.user_id = p_user_id) then
+    return identity_private.user_in_org_population(p_organization_id, p_user_id);
+  end if;
+  if exists (select 1 from offline_b1_private.a2_population pop where pop.organization_id = p_organization_id)
+     and identity_private.resolved_student_id(p_user_id) is not null then
+    return identity_private.user_in_org_population(p_organization_id, p_user_id);
   end if;
   return true;
 end;
@@ -1694,55 +1698,9 @@ returns boolean language sql stable security definer set search_path = '' as $fn
   );
 $fn$;
 
--- Owner decision (R3): Platform Admin AND respective Organization Heads may configure
--- organization populations. Non-Platform-Admin Heads who have a bound student record
--- must keep their own (program_code, year_level) inside a non-empty population.
-create or replace function public.set_organization_population_v2(p_organization_id uuid, p_pairs jsonb)
-returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '250ms' as $fn$
-declare
-  pairs jsonb;
-  v_is_admin boolean := public.is_platform_admin();
-  v_head_sid text;
-  v_head_prog text;
-  v_head_year smallint;
-begin
-  if p_organization_id is null then
-    raise exception 'Organization identifier required' using errcode = '22023';
-  end if;
-  if not v_is_admin and not public.can_manage_org(p_organization_id) then
-    raise exception 'Population not permitted' using errcode = '42501';
-  end if;
-  perform offline_b1_private.entry_manager_org(p_organization_id, true);
-  v_is_admin := public.is_platform_admin();
-  if not v_is_admin and not public.can_manage_org(p_organization_id) then
-    raise exception 'Population not permitted' using errcode = '42501';
-  end if;
-  perform 1 from public.organizations where id = p_organization_id for update;
-  pairs := offline_b1_private.a2_pairs(p_pairs);
-
-  if not v_is_admin and jsonb_array_length(pairs) > 0 then
-    v_head_sid := identity_private.resolved_student_id(auth.uid());
-    if v_head_sid is not null then
-      select s.program_code, s.year_level into v_head_prog, v_head_year
-        from public.students s where s.student_id = v_head_sid and s.active;
-      if v_head_prog is null or not (
-        pairs @> jsonb_build_array(jsonb_build_object('program_code', v_head_prog, 'year_level', v_head_year))
-      ) then
-        raise exception 'Organization population must include the managing Head student cohort'
-          using errcode = '42501';
-      end if;
-    end if;
-  end if;
-
-  delete from offline_b1_private.a2_population where organization_id = p_organization_id;
-  insert into offline_b1_private.a2_population
-    select p_organization_id, x->>'program_code', (x->>'year_level')::smallint
-      from jsonb_array_elements(pairs) x;
-  return jsonb_build_object('obligation_version', 2, 'organization_id', p_organization_id, 'pairs', pairs);
-end;
-$fn$;
-
 -- Organization-specific Staff appointment candidate selector for Web & Mobile (AUTH-R2-01).
+-- Organization population configuration (set_organization_population_v2) remains exclusively
+-- Platform Admin controlled per final owner decision (R4).
 -- Reads exclusively from the single authoritative student masterlist intersected with the
 -- organization's configured a2_population; never exposes students outside the organization.
 create function public.list_staff_appointment_candidates_v1(
@@ -2102,12 +2060,60 @@ begin
     join auth.users u on u.id = m.user_id
     left join public.students s on s.student_id = offline_b1_private.a42_identity(m.user_id)
     where m.organization_id = p_organization_id and m.active and m.role = 'staff'
+      and identity_private.is_org_officer_eligible(p_organization_id, m.user_id)
       and case when p_purpose = 'event' then
-        identity_private.is_org_officer_eligible(p_organization_id, m.user_id)
-        and not exists (select 1 from public.event_staff a where a.event_id = p_event_id
+        not exists (select 1 from public.event_staff a where a.event_id = p_event_id
           and a.staff_user_id = m.user_id and a.revoked_at is null)
       else m.user_id <> auth.uid() and s.student_id <> head_student end
     order by m.user_id limit p_limit offset p_offset
+  ) page;
+  return result;
+end;
+$fn$;
+
+create or replace function public.list_organization_event_summaries_v1(
+  p_organization_id uuid, p_limit integer default 100, p_offset integer default 0
+) returns jsonb language plpgsql stable security definer set search_path = '' set timezone = 'UTC' as $fn$
+declare actor uuid := auth.uid(); member_role text; result jsonb;
+begin
+  perform offline_b1_private.a42_read_committed();
+  if p_organization_id is null or p_limit is null or p_limit not between 1 and 100
+    or p_offset is null or p_offset < 0 then
+    raise exception 'Invalid organization read' using errcode = '22023';
+  end if;
+  select m.role into member_role
+  from public.organization_memberships m
+  join public.organizations o on o.id = m.organization_id and o.active
+  where m.organization_id = p_organization_id and m.user_id = actor and m.active
+    and public.hnu_verified_user()
+    and identity_private.is_org_officer_eligible(p_organization_id, actor);
+  if member_role is null then
+    raise exception 'Organization unavailable' using errcode = '42501';
+  end if;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'event_id', page.id, 'organization_id', p_organization_id,
+    'policy_version', page.policy_version, 'title', page.title,
+    'starts_at', page.starts_at, 'ends_at', page.ends_at, 'state', page.state,
+    'assigned', page.assigned) order by page.starts_at desc, page.id), '[]'::jsonb)
+  into result
+  from (
+    select e.id, e.policy_version, e.title, e.starts_at, e.ends_at, e.state,
+      (member_role = 'staff' and exists (
+        select from public.event_staff a where a.event_id = e.id
+          and a.staff_user_id = actor and a.revoked_at is null
+      )) as assigned
+    from public.events e
+    where e.organization_id = p_organization_id
+      and (e.policy_version = 1 or (e.policy_version = 2 and exists (
+        select from offline_b1_private.event_creation_receipts r
+        where r.event_id = e.id and r.organization_id = e.organization_id)))
+      and (e.state in ('OPEN', 'SYNCING', 'FINALIZED', 'LOCKED')
+        or (e.state = 'DRAFT' and (member_role = 'leader' or
+          (member_role = 'staff' and exists (
+            select from public.event_staff a where a.event_id = e.id
+              and a.staff_user_id = actor and a.revoked_at is null)))))
+    order by e.starts_at desc, e.id limit p_limit offset p_offset
   ) page;
   return result;
 end;
@@ -2149,16 +2155,299 @@ begin
 end;
 $fn$;
 
--- Update A4 / A4.2 student identity resolution to remove students.institutional_email dependency
--- for managed student accounts while preserving exact legacy behavior for pre-migration accounts.
+-- Update A4 / A4.2 / A4.3 / A4.4 / A4.5 identity and former-member officer eligibility checks
+-- so managed student accounts resolve without students.institutional_email and former members
+-- lose dispute, lock/clearance, settlement, and Head reporting authority consistently across
+-- empty or updated populations while preserving all historical decisions, settlements, and audits.
 create or replace function offline_b1_private.a4_current_student()
 returns text language sql stable set search_path = '' as $fn$
   select identity_private.resolved_student_id(auth.uid());
 $fn$;
 
+create or replace function offline_b1_private.a42_verified_email(p_user uuid)
+returns text language sql stable set search_path = '' as $fn$
+  select case
+    when exists (select 1 from identity_private.account_security s where s.user_id = p_user) then
+      case when identity_private.is_verified_account(p_user) then identity_private.resolved_hnu_email(p_user) else null end
+    else (
+      select membership_private.valid_email(u.email) from auth.users u
+      where u.id = p_user and u.email_confirmed_at is not null
+        and membership_private.valid_email(u.email) is not null
+        and (select count(*) from auth.users x
+             where membership_private.normalized(x.email) = membership_private.valid_email(u.email)) = 1
+    )
+  end;
+$fn$;
+
 create or replace function offline_b1_private.a42_identity(p_user uuid)
 returns text language sql stable set search_path = '' as $fn$
   select identity_private.resolved_student_id(p_user);
+$fn$;
+
+create or replace function offline_b1_private.a42_authority(p_org uuid, p_user uuid)
+returns text language sql stable set search_path = '' as $fn$
+  select case
+    when m.active and m.role = 'leader' then 'head:' || m.revision::text
+    when m.active and m.role = 'staff' and g.active and g.membership_revision = m.revision
+      then 'delegate:' || m.revision::text || ':' || g.revision::text
+    else null end
+  from public.organizations o
+  left join public.organization_memberships m on m.organization_id = o.id and m.user_id = p_user
+  left join lateral (select x.active, x.membership_revision, x.revision from offline_b1_private.a42_review_grants x
+    where x.organization_id = o.id and x.user_id = p_user order by x.revision desc limit 1) g on true
+  where o.id = p_org and o.active
+    and offline_b1_private.a42_identity(p_user) is not null
+    and identity_private.is_org_officer_eligible(o.id, p_user);
+$fn$;
+
+create or replace function offline_b1_private.a42_conflict_candidates(p_org uuid)
+returns table(reviewer_id uuid, is_head boolean, current_designation boolean)
+language sql stable set search_path = '' as $fn$
+  select m.user_id, m.role = 'leader',
+    m.active
+    and identity_private.is_org_officer_eligible(m.organization_id, m.user_id)
+    and (m.role = 'leader' or
+      (m.role = 'staff' and coalesce(g.active and g.membership_revision = m.revision, false)))
+  from public.organization_memberships m
+  left join lateral (select x.active, x.membership_revision from offline_b1_private.a42_review_grants x
+    where x.organization_id = m.organization_id and x.user_id = m.user_id order by x.revision desc limit 1) g on true
+  where m.organization_id = p_org and (m.role = 'leader' or coalesce(g.active, false));
+$fn$;
+
+create or replace function public.get_dispute_review_grant_v1(p_organization_id uuid, p_user_id uuid)
+returns jsonb language plpgsql stable security definer set search_path = '' set timezone = 'UTC' as $fn$
+declare result jsonb;
+begin
+  perform offline_b1_private.a42_read_committed();
+  select jsonb_build_object('organization_id', o.id, 'user_id', m.user_id,
+    'head_revision', h.revision::text, 'membership_revision', m.revision::text,
+    'revision', coalesce(g.revision, 0)::text,
+    'active', coalesce(g.active and g.membership_revision = m.revision
+      and m.active and m.role = 'staff'
+      and offline_b1_private.a42_identity(m.user_id) is not null
+      and identity_private.is_org_officer_eligible(o.id, m.user_id), false))
+    into result from public.organizations o
+    join public.organization_memberships h on h.organization_id = o.id and h.user_id = auth.uid() and h.active and h.role = 'leader'
+    join public.organization_memberships m on m.organization_id = o.id and m.user_id = p_user_id
+    left join lateral (select x.* from offline_b1_private.a42_review_grants x where x.organization_id = o.id
+      and x.user_id = m.user_id order by x.revision desc limit 1) g on true
+    where o.id = p_organization_id and o.active and m.user_id <> h.user_id
+      and offline_b1_private.a42_verified_email(h.user_id) is not null
+      and identity_private.is_org_officer_eligible(o.id, h.user_id);
+  if result is null then raise exception 'Dispute unavailable' using errcode = '42501'; end if;
+  return result;
+end;
+$fn$;
+
+create or replace function public.set_dispute_review_grant_v1(p_organization_id uuid, p_user_id uuid, p_active boolean,
+  p_expected_head_revision bigint, p_expected_membership_revision bigint, p_expected_revision bigint, p_request_id uuid)
+returns jsonb language plpgsql volatile security definer set search_path = '' set timezone = 'UTC' set lock_timeout = '250ms' as $fn$
+declare uid uuid := auth.uid(); h bigint; m public.organization_memberships%rowtype;
+  prior offline_b1_private.a42_review_grants%rowtype; receipt offline_b1_private.a42_review_grants%rowtype;
+  replay boolean := false;
+begin
+  perform offline_b1_private.a42_read_committed();
+  if p_request_id is null or p_user_id is null or p_active is null
+    or p_expected_head_revision is null or p_expected_head_revision < 1
+    or p_expected_membership_revision is null or p_expected_membership_revision < 1
+    or p_expected_revision is null or p_expected_revision < 0 then
+    raise exception 'Invalid review grant' using errcode = '22023';
+  end if;
+  if uid is null or uid = p_user_id or offline_b1_private.a42_verified_email(uid) is null
+    or not identity_private.is_org_officer_eligible(p_organization_id, uid)
+    or not exists(select 1 from public.organization_memberships head_member join public.organizations o on o.id = head_member.organization_id
+      where head_member.organization_id = p_organization_id and head_member.user_id = uid
+        and head_member.active and head_member.role = 'leader' and o.active) then
+    raise exception 'Dispute unavailable' using errcode = '42501';
+  end if;
+  perform 1 from public.organizations o where o.id = p_organization_id and o.active for update;
+  if not found or uid is null or uid = p_user_id then raise exception 'Dispute unavailable' using errcode = '42501'; end if;
+  perform 1 from auth.users u where u.id = uid for share;
+  select x.revision into h from public.organization_memberships x
+    where x.organization_id = p_organization_id and x.user_id = uid and x.active and x.role = 'leader' for share;
+  if h is null or offline_b1_private.a42_verified_email(uid) is null
+    or not identity_private.is_org_officer_eligible(p_organization_id, uid) then
+    raise exception 'Dispute unavailable' using errcode = '42501';
+  end if;
+  if p_active then
+    perform offline_b1_private.a42_lock_identity(p_user_id);
+    if not identity_private.is_org_officer_eligible(p_organization_id, p_user_id) then
+      raise exception 'Dispute unavailable' using errcode = '42501';
+    end if;
+  end if;
+  select * into m from public.organization_memberships x
+    where x.organization_id = p_organization_id and x.user_id = p_user_id for share;
+  if not found or (p_active and (not m.active or m.role <> 'staff')) then
+    raise exception 'Dispute unavailable' using errcode = '42501';
+  end if;
+  if h <> p_expected_head_revision or m.revision <> p_expected_membership_revision then
+    raise exception 'Stale review grant' using errcode = '55000';
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('a42-grant:' || uid::text || ':' || p_request_id::text, 0));
+  select * into prior from offline_b1_private.a42_review_grants g where g.organization_id = p_organization_id
+    and g.user_id = p_user_id order by g.revision desc limit 1;
+  select * into receipt from offline_b1_private.a42_review_grants g where g.actor_id = uid and g.request_id = p_request_id;
+  if found then
+    if receipt.organization_id <> p_organization_id or receipt.user_id <> p_user_id or receipt.active <> p_active
+      or receipt.revision <> p_expected_revision + 1 or receipt.membership_revision <> p_expected_membership_revision
+      or receipt.head_revision <> p_expected_head_revision then
+      raise exception 'Dispute request conflicts' using errcode = '23505';
+    end if;
+    if receipt.revision <> prior.revision then raise exception 'Stale review grant' using errcode = '55000'; end if;
+    replay := true;
+  else
+    if coalesce(prior.revision, 0) <> p_expected_revision then
+      raise exception 'Stale review grant' using errcode = '55000';
+    end if;
+    if (p_active and coalesce(prior.active and prior.membership_revision = m.revision, false))
+      or (not p_active and not coalesce(prior.active, false)) then
+      raise exception 'Review grant unchanged' using errcode = '55000';
+    end if;
+    insert into offline_b1_private.a42_review_grants(organization_id, user_id, revision, membership_revision, head_revision,
+      active, actor_id, request_id, recorded_at)
+    values(p_organization_id, p_user_id, p_expected_revision + 1, m.revision, h, p_active, uid, p_request_id, clock_timestamp())
+    returning * into receipt;
+  end if;
+  if offline_b1_private.a42_verified_email(uid) is null
+    or not identity_private.is_org_officer_eligible(p_organization_id, uid)
+    or (p_active and (offline_b1_private.a42_identity(p_user_id) is null
+      or not identity_private.is_org_officer_eligible(p_organization_id, p_user_id))) then
+    raise exception 'Dispute unavailable' using errcode = '42501';
+  end if;
+  return (to_jsonb(receipt) - 'revision' - 'membership_revision' - 'head_revision') || jsonb_build_object(
+    'revision', receipt.revision::text, 'membership_revision', receipt.membership_revision::text,
+    'head_revision', receipt.head_revision::text, 'replayed', replay);
+end;
+$fn$;
+
+create or replace function offline_b1_private.a43_scope(p_org uuid, p_user uuid, p_allow_admin boolean)
+returns text language sql stable set search_path = '' as $fn$
+  select case
+    when p_allow_admin and offline_b1_private.a43_is_admin(p_user) then 'admin'
+    when m.active and m.role = 'leader' and identity_private.is_org_officer_eligible(o.id, p_user)
+      then 'head:' || m.revision::text end
+  from public.organizations o
+  left join public.organization_memberships m on m.organization_id = o.id and m.user_id = p_user
+  where o.id = p_org and o.active and offline_b1_private.a42_verified_email(p_user) is not null;
+$fn$;
+
+create or replace function offline_b1_private.a44_authority(p_org uuid, p_user uuid)
+returns text language sql stable set search_path = '' as $fn$
+  select case when m.active and m.role = 'leader' then 'head:' || m.revision::text
+    when m.active and m.role = 'staff' and g.active and g.membership_revision = m.revision
+      and g.target_student_id = offline_b1_private.a42_identity(p_user)
+      then 'delegate:' || m.revision::text || ':' || g.revision::text end
+  from public.organizations o
+  join public.organization_memberships m on m.organization_id = o.id and m.user_id = p_user
+  left join lateral (select x.* from offline_b1_private.a44_settlement_grants x
+    where x.organization_id = o.id and x.user_id = p_user order by x.revision desc limit 1) g on true
+  where o.id = p_org and o.active
+    and offline_b1_private.a42_identity(p_user) is not null
+    and identity_private.is_org_officer_eligible(o.id, p_user);
+$fn$;
+
+create or replace function public.get_settlement_grant_v1(p_organization_id uuid, p_user_id uuid)
+returns jsonb language plpgsql stable security definer set search_path = '' set timezone = 'UTC' as $fn$
+declare result jsonb;
+begin
+  perform offline_b1_private.a42_read_committed();
+  select jsonb_build_object('organization_id', o.id, 'user_id', m.user_id,
+    'head_revision', h.revision::text, 'membership_revision', m.revision::text,
+    'revision', coalesce(g.revision, 0)::text, 'designated', coalesce(g.active, false),
+    'active', coalesce(g.active and g.membership_revision = m.revision and m.active and m.role = 'staff'
+      and g.target_student_id = offline_b1_private.a42_identity(m.user_id)
+      and identity_private.is_org_officer_eligible(o.id, m.user_id), false))
+    into result from public.organizations o
+    join public.organization_memberships h on h.organization_id = o.id and h.user_id = auth.uid() and h.active and h.role = 'leader'
+    join public.organization_memberships m on m.organization_id = o.id and m.user_id = p_user_id
+    left join lateral (select x.* from offline_b1_private.a44_settlement_grants x where x.organization_id = o.id
+      and x.user_id = m.user_id order by x.revision desc limit 1) g on true
+    where o.id = p_organization_id and o.active and m.user_id <> h.user_id
+      and offline_b1_private.a42_identity(h.user_id) is not null
+      and identity_private.is_org_officer_eligible(o.id, h.user_id);
+  if result is null then raise exception 'Settlement unavailable' using errcode = '42501'; end if;
+  return result;
+end;
+$fn$;
+
+create or replace function public.set_settlement_grant_v1(p_organization_id uuid, p_user_id uuid, p_active boolean,
+  p_expected_head_revision bigint, p_expected_membership_revision bigint, p_expected_revision bigint, p_request_id uuid)
+returns jsonb language plpgsql volatile security definer set search_path = '' set timezone = 'UTC' set lock_timeout = '250ms' as $fn$
+declare uid uuid := auth.uid(); token text; sid text; target_sid text; member_row public.organization_memberships%rowtype;
+  prior offline_b1_private.a44_settlement_grants%rowtype; receipt offline_b1_private.a44_settlement_grants%rowtype;
+  replay boolean := false;
+begin
+  perform offline_b1_private.a42_read_committed();
+  if p_organization_id is null or p_request_id is null or p_user_id is null or p_active is null
+    or p_expected_head_revision is null or p_expected_head_revision < 1
+    or p_expected_membership_revision is null or p_expected_membership_revision < 1
+    or p_expected_revision is null or p_expected_revision < 0 then
+    raise exception 'Invalid settlement request' using errcode = '22023';
+  end if;
+  if uid = p_user_id or coalesce(offline_b1_private.a44_authority(p_organization_id, uid) like 'head:%', false) = false then
+    raise exception 'Settlement unavailable' using errcode = '42501';
+  end if;
+  perform 1 from public.organizations o where o.id = p_organization_id and o.active for update;
+  if not found then raise exception 'Settlement unavailable' using errcode = '42501'; end if;
+  token := offline_b1_private.a43_lock_scope(p_organization_id, uid, false, true);
+  sid := offline_b1_private.a42_identity(uid);
+  if not exists(select 1 from public.organization_memberships m where m.organization_id = p_organization_id
+    and m.user_id = p_user_id and (not p_active or (m.active and m.role = 'staff'))) then
+    raise exception 'Settlement unavailable' using errcode = '42501';
+  end if;
+  if p_active then
+    if offline_b1_private.a42_identity(p_user_id) is null
+       or not identity_private.is_org_officer_eligible(p_organization_id, p_user_id) then
+      raise exception 'Settlement unavailable' using errcode = '42501';
+    end if;
+    target_sid := offline_b1_private.a42_lock_identity(p_user_id);
+    if target_sid = sid then raise exception 'Settlement unavailable' using errcode = '42501'; end if;
+  end if;
+  select * into member_row from public.organization_memberships m where m.organization_id = p_organization_id
+    and m.user_id = p_user_id for share;
+  if not found or (p_active and (not member_row.active or member_row.role <> 'staff'
+     or not identity_private.is_org_officer_eligible(p_organization_id, p_user_id))) then
+    raise exception 'Settlement unavailable' using errcode = '42501';
+  end if;
+  if token <> ('head:' || p_expected_head_revision::text) or member_row.revision <> p_expected_membership_revision then
+    raise exception 'Stale settlement authority' using errcode = '55000';
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('a44-grant:' || uid::text || ':' || p_request_id::text, 0));
+  select * into prior from offline_b1_private.a44_settlement_grants x where x.organization_id = p_organization_id
+    and x.user_id = p_user_id order by x.revision desc limit 1;
+  select * into receipt from offline_b1_private.a44_settlement_grants x where x.actor_id = uid and x.request_id = p_request_id;
+  if found then
+    if receipt.organization_id <> p_organization_id or receipt.user_id <> p_user_id or receipt.active <> p_active
+      or receipt.revision <> p_expected_revision + 1 or receipt.membership_revision <> p_expected_membership_revision
+      or receipt.head_revision <> p_expected_head_revision then raise exception 'Settlement request conflicts' using errcode = '23505'; end if;
+    if receipt.revision is distinct from prior.revision or receipt.actor_student_id <> sid
+      or (p_active and receipt.target_student_id is distinct from target_sid) then
+      raise exception 'Stale settlement authority' using errcode = '55000';
+    end if;
+    replay := true;
+  else
+    if coalesce(prior.revision, 0) <> p_expected_revision then raise exception 'Stale settlement revision' using errcode = '55000'; end if;
+    if (p_active and coalesce(prior.active and prior.membership_revision = member_row.revision
+        and prior.target_student_id = target_sid, false))
+      or (not p_active and not coalesce(prior.active, false)) then
+      raise exception 'Settlement grant unchanged' using errcode = '55000';
+    end if;
+    if not p_active then target_sid := prior.target_student_id; end if;
+    insert into offline_b1_private.a44_settlement_grants(organization_id, user_id, revision, membership_revision, head_revision,
+      active, target_student_id, actor_id, actor_student_id, request_id, recorded_at)
+      values(p_organization_id, p_user_id, p_expected_revision + 1, member_row.revision, p_expected_head_revision,
+        p_active, target_sid, uid, sid, p_request_id, clock_timestamp()) returning * into receipt;
+  end if;
+  if offline_b1_private.a44_authority(p_organization_id, uid) is distinct from token
+    or offline_b1_private.a42_identity(uid) is distinct from sid
+    or (p_active and (offline_b1_private.a42_identity(p_user_id) is distinct from target_sid
+      or not identity_private.is_org_officer_eligible(p_organization_id, p_user_id))) then
+    raise exception 'Settlement unavailable' using errcode = '42501';
+  end if;
+  return (to_jsonb(receipt) - 'actor_student_id' - 'target_student_id') || jsonb_build_object(
+    'revision', receipt.revision::text, 'membership_revision', receipt.membership_revision::text,
+    'head_revision', receipt.head_revision::text, 'replayed', replay);
+end;
 $fn$;
 
 create or replace function offline_b1_private.a42_lock_identity(p_user uuid)

@@ -1,11 +1,13 @@
--- DASH-AUTH-IMPLEMENTATION-001 (Corrective Revision R3):
+-- DASH-AUTH-IMPLEMENTATION-001 (Corrective Revision R4):
 -- Covers R1 existing-account continuity & mandatory password rotation, R2 closed-alpha
 -- onboarding compatibility, R3 student-only identity enforcement, R4 idempotent retry &
 -- fencing, R5 5-key/14-key contract compatibility, R6 graduated/suspended retirement,
--- AUTH-R1-01 / AUTH-R1-02 derived organization-population boundaries, and
--- AUTH-R2-01 / AUTH-R2-02 candidate discovery, Head population config & former-member bounds.
+-- AUTH-R1-01 / AUTH-R1-02 derived organization-population boundaries,
+-- AUTH-R2-01 / AUTH-R2-02 candidate discovery & former-member bounds, and
+-- AUTH-R3-01..03 exclusive Platform Admin population config, empty populations,
+-- disputes/settlements, offline reconciliation after officer departure & manual Head succession.
 begin;
-select plan(110);
+select no_plan();
 
 -- ---------------------------------------------------------------------------
 -- Fixtures: Platform Admin, SYCOMP Org + Head, Staff, 2 newly provisioned
@@ -688,28 +690,27 @@ select throws_ok(
   $q$select public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000001')$q$,
   '42501', null, 'AUTH-R2-01: Outsider denied Staff appointment candidate listing');
 
--- Respective Head AND Platform Admin may configure organization populations
+-- Final owner decision (R4): Organization population configuration is EXCLUSIVELY Platform Admin
 select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
-select is(
-  public.set_organization_population_v2('b3000000-0000-4000-8000-000000000002',
-    '[{"program_code":"BSCS","year_level":4}]'::jsonb)->'pairs',
-  '[{"program_code":"BSCS","year_level":4}]'::jsonb,
-  'R3: Respective Organization Head may configure own organization population');
+select throws_ok(
+  $q$select public.set_organization_population_v2('b3000000-0000-4000-8000-000000000002',
+    '[{"program_code":"BSCS","year_level":4}]'::jsonb)$q$,
+  '42501', null, 'R4: Organization Head denied population configuration on unconfigured org');
 select throws_ok(
   $q$select public.set_organization_population_v2('b3000000-0000-4000-8000-000000000001',
-    '[{"program_code":"BSN","year_level":2}]'::jsonb)$q$,
-  '42501', null, 'R3: Non-admin Head cannot drop own student cohort from non-empty population');
+    '[{"program_code":"BSCS","year_level":4}]'::jsonb)$q$,
+  '42501', null, 'R4: Organization Head denied population configuration on own org');
 select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000003', true);
 select throws_ok(
   $q$select public.set_organization_population_v2('b3000000-0000-4000-8000-000000000001',
     '[{"program_code":"BSCS","year_level":3}]'::jsonb)$q$,
-  '42501', null, 'R3: Staff denied organization population configuration');
+  '42501', null, 'R4: Staff denied organization population configuration');
 select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000001', true);
 select is(
   public.set_organization_population_v2('b3000000-0000-4000-8000-000000000002',
     '[{"program_code":"BSN","year_level":2}]'::jsonb)->'pairs',
   '[{"program_code":"BSN","year_level":2}]'::jsonb,
-  'R3: Platform Admin retains unrestricted organization population authority');
+  'R4: Platform Admin retains exclusive organization population authority');
 
 -- AUTH-R2-02: Student leaving org loses officer eligibility & former-org assisted recovery while preserving account & history
 select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
@@ -794,6 +795,390 @@ select ok(
   and exists (select 1 from public.event_roster where event_id = 'b5000000-0000-4000-8000-000000000002' and student_id = '06912334')
   and exists (select 1 from public.attendance_records where event_id = 'b5000000-0000-4000-8000-000000000002' and student_id = '06912334'),
   'AUTH-R2-02: Historical event_staff, frozen event_roster, and attendance_records preserved after leaving org');
+
+-- ---------------------------------------------------------------------------
+-- 9. AUTH-R3-01..03: Empty Populations, Offline Evidence Reconciliation After
+--    Officer Departure, Disputes & Settlements Former-Member Consistency,
+--    and Explicit Manual Head Succession
+-- ---------------------------------------------------------------------------
+-- Prepare Marco (00000011, managed student BSCS/2) as active Staff in sycomp-r1 (revision 3)
+-- and link regular staff 00000003 (BSCS/3) while deactivating legacy-recovery user 00000020
+-- so all active officers of sycomp-r1 resolve cleanly for Policy-2 A2 freeze.
+insert into public.students(student_id, full_name, program_code, year_level, active, institutional_email)
+  values ('06912351', 'Regular Staff Student', 'BSCS', 3, true, 'regular-staff@hnu.edu.ph');
+insert into public.profiles(user_id, student_id)
+  values ('b1000000-0000-4000-8000-000000000003', '06912351');
+update public.organization_memberships
+   set active = false, revision = revision + 1
+ where organization_id = 'b3000000-0000-4000-8000-000000000001'
+   and user_id = 'b1000000-0000-4000-8000-000000000020';
+insert into offline_b1_private.a2_enabled_organizations(organization_id)
+  values ('b3000000-0000-4000-8000-000000000001') on conflict do nothing;
+insert into offline_b1_private.a4_enabled_organizations(organization_id)
+  values ('b3000000-0000-4000-8000-000000000001') on conflict do nothing;
+
+-- Restore Marco's fresh session claims (no fencing set on Marco in Sections 1-7; clear session_valid_after from Section 5 none)
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.update_head_staff('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011', true, 2)->>'status',
+  'updated',
+  'R4 setup: Marco reactivated as SYCOMP Staff (revision 3)');
+
+-- 9A. Empty population fails closed for managed student officers (zero accidental re-grant)
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select is(jsonb_array_length(public.my_account_identity()->'organization_roles'), 1,
+  'R4 empty-pop: Marco holds active Staff role while in configured population');
+select lives_ok(
+  $q$select public.list_organization_event_summaries_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  'R4 empty-pop: Marco reads org event summaries while in configured population');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000001', true);
+select is(
+  public.set_organization_population_v2('b3000000-0000-4000-8000-000000000001', '[]'::jsonb)->'pairs',
+  '[]'::jsonb,
+  'R4 empty-pop: Platform Admin clears org population to empty');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select ok(public.hnu_verified_user(),
+  'R4 empty-pop: Managed officer retains DASH account when org population is empty');
+select is(jsonb_array_length(public.my_account_identity()->'organization_roles'), 0,
+  'R4 empty-pop: Managed officer immediately loses org role when population is empty');
+select ok(not public.can_view_org('b3000000-0000-4000-8000-000000000001'),
+  'R4 empty-pop: Managed officer loses can_view_org when population is empty');
+select throws_ok(
+  $q$select public.list_organization_event_summaries_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'R4 empty-pop: Managed officer denied list_organization_event_summaries_v1 when population is empty');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000001', true);
+select is(
+  jsonb_array_length(public.set_organization_population_v2('b3000000-0000-4000-8000-000000000001',
+    '[{"program_code":"BSCS","year_level":2},{"program_code":"BSCS","year_level":3},{"program_code":"BSCS","year_level":4}]'::jsonb)->'pairs'),
+  3,
+  'R4 empty-pop: Platform Admin restores org population');
+
+-- 9B. Offline evidence reconciliation following officer departure (Policy-2 A2 event)
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select set_config('r4.ev',
+  public.create_event_obligations_v2(
+    'b3000000-0000-4000-8000-000000000001',
+    'b7000000-0000-4000-8000-000000000001',
+    'R4 Departure Reconciliation Event',
+    now() - interval '1 hour',
+    now() + interval '1 hour',
+    '{"regular":{"mode":"disabled","pairs":[]},"officer":{"mode":"all_eligible","pairs":[]}}'::jsonb
+  )->>'event_id', true);
+select lives_ok(
+  $q$select public.save_event_checkpoint_obligations_v2(
+    current_setting('r4.ev')::uuid, 'b7100000-0000-4000-8000-000000000001',
+    'create', 'Arrival Check', 'IN', now() - interval '30 minutes', now() + interval '30 minutes',
+    1, false, 0, true, 5000)$q$,
+  'R4 offline: Head creates A2 checkpoint');
+select set_config('r4.tok',
+  public.preview_event_obligations_v2(current_setting('r4.ev')::uuid)->>'preview_token', true);
+select is(
+  (public.freeze_event_obligations_v2(current_setting('r4.ev')::uuid, current_setting('r4.tok'))->>'roster_count')::int,
+  3,
+  'R4 offline: A2 event freezes all 3 eligible officers');
+select set_config('r4.assign',
+  public.assign_event_staff_v2(current_setting('r4.ev')::uuid, 'b1000000-0000-4000-8000-000000000011')->>'assignment_id', true);
+
+-- Marco prepares offline capture, Head opens event, Marco submits pre-departure capture
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select set_config('r4.prep',
+  public.prepare_offline_capture_v2(
+    current_setting('r4.ev')::uuid,
+    current_setting('r4.assign')::uuid,
+    'b7200000-0000-4000-8000-000000000001'
+  )->>'preparation_id', true);
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(public.open_event_v2(current_setting('r4.ev')::uuid, false)->>'event_state', 'OPEN',
+  'R4 offline: Head opens event with Marco prepared');
+select pg_sleep(0.06);
+select set_config('r4.cap_ts', to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), true);
+select pg_sleep(0.06);
+select is(
+  public.close_event_v2(
+    current_setting('r4.ev')::uuid,
+    'b7350000-0000-4000-8000-000000000001',
+    jsonb_build_array(jsonb_build_object(
+      'checkpoint_id', 'b7100000-0000-4000-8000-000000000001',
+      'opens_at', now() - interval '30 minutes',
+      'closes_at', now() + interval '30 minutes'
+    )),
+    false,
+    'Close event for offline sync'
+  )->>'event_state',
+  'SYNCING',
+  'R4 offline: Head closes event into SYNCING');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select is(
+  public.submit_offline_capture_v2(
+    current_setting('r4.prep')::uuid,
+    'b7300000-0000-4000-8000-000000000001',
+    'b7100000-0000-4000-8000-000000000001',
+    '06912351',
+    jsonb_build_object(
+      'anchor_request_elapsed_ms', 1000,
+      'anchor_response_elapsed_ms', 1005,
+      'qr_elapsed_ms', 1060,
+      'confirmation_elapsed_ms', 1065,
+      'qr_wall_at', current_setting('r4.cap_ts'),
+      'confirmation_wall_at', current_setting('r4.cap_ts'),
+      'anchor_boot_marker', 'boot-r4-1',
+      'capture_boot_marker', 'boot-r4-1',
+      'anchor_provenance', 'original',
+      'anomaly', 'none'
+    )
+  )->>'capture_id',
+  'b7300000-0000-4000-8000-000000000001',
+  'R4 offline: Eligible Staff Marco uploads capture before departure');
+reset role;
+
+-- Officer departs org mid-sync via semester roster update (BSCS -> BSN)
+update public.students set program_code = 'BSN' where student_id = '06912335';
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select throws_ok(
+  $q$select public.submit_offline_capture_v2(
+    current_setting('r4.prep')::uuid,
+    'b7300000-0000-4000-8000-000000000002',
+    'b7100000-0000-4000-8000-000000000001',
+    '06912350',
+    '{"anchor_request_elapsed_ms":1000,"anchor_response_elapsed_ms":1005,"qr_elapsed_ms":1070,"confirmation_elapsed_ms":1075,"qr_wall_at":"2026-12-31T06:00:00Z","confirmation_wall_at":"2026-12-31T06:00:01Z","anchor_boot_marker":"boot-r4-1","capture_boot_marker":"boot-r4-1","anchor_provenance":"original","anomaly":"none"}'::jsonb
+  )$q$,
+  '42501', null, 'R4 offline: Departed Staff immediately blocked from submitting new offline captures');
+select throws_ok(
+  $q$select public.complete_offline_preparation_v2(current_setting('r4.prep')::uuid, 1)$q$,
+  '42501', null, 'R4 offline: Departed Staff blocked from self-completing preparation');
+reset role;
+
+-- Simulate 25h elapsed after closure (test-only trigger pause inside rolled-back tx)
+alter table offline_b1_private.closures disable trigger user;
+update offline_b1_private.closures
+   set closed_at = closed_at - interval '25 hours',
+       initial_deadline = (closed_at - interval '25 hours') + interval '24 hours'
+ where event_id = current_setting('r4.ev')::uuid;
+alter table offline_b1_private.closures enable trigger user;
+alter table public.events disable trigger user;
+update public.events
+   set opened_at = opened_at - interval '25 hours',
+       closed_at = (select c.closed_at from offline_b1_private.closures c where c.event_id = public.events.id),
+       sync_deadline = (select c.initial_deadline from offline_b1_private.closures c where c.event_id = public.events.id)
+ where id = current_setting('r4.ev')::uuid;
+alter table public.events enable trigger user;
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.seal_offline_uploads_v2(current_setting('r4.ev')::uuid, true, false, 'Deadline passed after staff departure')->>'early',
+  'false',
+  'R4 offline: Head deadline-seals event after officer departure');
+select is(
+  public.account_offline_preparation_loss_v2(
+    current_setting('r4.ev')::uuid, current_setting('r4.prep')::uuid,
+    'revoked', 'Officer left organization before completion'
+  )->>'disposition',
+  'revoked',
+  'R4 offline: Head accounts for departed Staff preparation as revoked while keeping uploaded claims');
+reset role;
+select set_config(
+  'r4.rev_ts',
+  (select greatest(hard_start, coalesce(plausible_start, hard_start))::text
+     from offline_b1_private.claims_v2
+    where capture_id = 'b7300000-0000-4000-8000-000000000001'),
+  true
+);
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.review_offline_capture_v2(
+    current_setting('r4.ev')::uuid,
+    'b7300000-0000-4000-8000-000000000001',
+    'approve',
+    'Corroborated departed staff pre-departure capture',
+    'synthetic_organizer_observation',
+    'synthetic:r4-departure-obs',
+    current_setting('r4.rev_ts')::timestamptz
+  )->>'decision',
+  'approve',
+  'R4 offline: Head adjudicates departed Staff pre-departure exception capture');
+select is(
+  public.confirm_offline_reconciliation_v2(current_setting('r4.ev')::uuid, false, null)->>'policy_version',
+  '2',
+  'R4 offline: Head confirms reconciliation with departed Staff evidence');
+select is(
+  (public.finalize_event_obligations_v2(current_setting('r4.ev')::uuid)->>'winner_count')::int,
+  1,
+  'R4 offline: Finalization reconciles departed Staff pre-departure capture as deterministic winner');
+reset role;
+
+select ok(
+  exists (
+    select 1 from public.attendance_scans
+     where event_id = current_setting('r4.ev')::uuid
+       and student_id = '06912351'
+       and source = 'offline_v2'
+       and submitted_by = 'b1000000-0000-4000-8000-000000000011'
+  ) and exists (
+    select 1 from public.attendance_records
+     where event_id = current_setting('r4.ev')::uuid
+       and student_id = '06912351'
+       and status = 'PRESENT'
+  ),
+  'R4 offline: Departed Staff submitted_by audit attribution and reconciled PRESENT record preserved');
+
+-- 9C. Disputes & Settlements former-member consistency
+-- Finalization automatically published the A4 event (a4_enabled_organizations); verify publication exists,
+-- restore Marco temporarily to BSCS/2 to issue dispute & settlement grants, lock event, then depart Marco
+select ok(
+  exists (select 1 from offline_b1_private.a4_publications where event_id = current_setting('r4.ev')::uuid),
+  'R4 A4: Finalization automatically published event results');
+update public.students set program_code = 'BSCS' where student_id = '06912335';
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.set_dispute_review_grant_v1(
+    'b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011',
+    true, 1, 3, 0, 'b7400000-0000-4000-8000-000000000002')->>'active',
+  'true',
+  'R4 A4.2: Head grants dispute review authority to eligible Staff Marco');
+select is(
+  public.set_settlement_grant_v1(
+    'b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011',
+    true, 1, 3, 0, 'b7400000-0000-4000-8000-000000000003')->>'active',
+  'true',
+  'R4 A4.4: Head grants settlement authority to eligible Staff Marco');
+select ok(
+  exists (
+    select 1 from jsonb_array_elements(
+      public.list_staff_candidates_v1('b3000000-0000-4000-8000-000000000001', 'settlement')
+    ) x where x->>'user_id' = 'b1000000-0000-4000-8000-000000000011'
+  ),
+  'R4 A4.4: Eligible Staff Marco appears in settlement Staff candidates');
+reset role;
+
+-- Simulate dispute grace elapsing (test-only trigger pause inside rolled-back tx) so Head can lock event
+alter table offline_b1_private.a4_publications disable trigger user;
+update offline_b1_private.a4_publications
+   set published_at = published_at - interval '8 days',
+       dispute_deadline = (published_at - interval '8 days') + make_interval(days => grace_days)
+ where event_id = current_setting('r4.ev')::uuid;
+alter table offline_b1_private.a4_publications enable trigger user;
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.lock_event_attendance_v1(current_setting('r4.ev')::uuid, 'b7400000-0000-4000-8000-000000000004', 'Grace elapsed')->>'event_id',
+  current_setting('r4.ev'),
+  'R4 A4.3: Head locks event attendance');
+
+-- Confirm Marco has dispute & settlement access BEFORE leaving organization
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select is(jsonb_array_length(public.list_review_events_v1('b3000000-0000-4000-8000-000000000001')->'items'), 1,
+  'R4 A4.2: Eligible delegate Marco reads review events');
+select is(jsonb_array_length(public.list_settlement_events_v1('b3000000-0000-4000-8000-000000000001')->'items'), 1,
+  'R4 A4.4: Eligible delegate Marco reads settlement events');
+reset role;
+
+-- Marco leaves organization population again (BSCS -> BSN)
+update public.students set program_code = 'BSN' where student_id = '06912335';
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select throws_ok(
+  $q$select public.list_review_events_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'R4 A4.2: Former member immediately loses dispute review authority');
+select throws_ok(
+  $q$select public.list_settlement_events_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'R4 A4.4: Former member immediately loses settlement event authority');
+select throws_ok(
+  $q$select public.list_settlement_participants_v1('b3000000-0000-4000-8000-000000000001', current_setting('r4.ev')::uuid)$q$,
+  '42501', null, 'R4 A4.4: Former member immediately loses settlement participant authority');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.get_dispute_review_grant_v1('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011')->>'active',
+  'false',
+  'R4 A4.2: get_dispute_review_grant_v1 reports active=false for former member');
+select is(
+  public.get_settlement_grant_v1('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011')->>'active',
+  'false',
+  'R4 A4.4: get_settlement_grant_v1 reports active=false for former member');
+select ok(
+  not exists (
+    select 1 from jsonb_array_elements(
+      public.list_staff_candidates_v1('b3000000-0000-4000-8000-000000000001', 'settlement')
+    ) x where x->>'user_id' = 'b1000000-0000-4000-8000-000000000011'
+  ),
+  'R4 A4.4: Former member excluded from settlement Staff candidates');
+select is(
+  public.set_dispute_review_grant_v1(
+    'b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011',
+    false, 1, 3, 1, 'b7400000-0000-4000-8000-000000000005')->>'active',
+  'false',
+  'R4 A4.2: Head can explicitly revoke former member dispute review grant');
+select throws_ok(
+  $q$select public.set_dispute_review_grant_v1(
+    'b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011',
+    true, 1, 3, 2, 'b7400000-0000-4000-8000-000000000006')$q$,
+  '42501', null, 'R4 A4.2: Head cannot re-grant dispute review authority to former member');
+select is(
+  public.set_settlement_grant_v1(
+    'b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011',
+    false, 1, 3, 1, 'b7400000-0000-4000-8000-000000000007')->>'active',
+  'false',
+  'R4 A4.4: Head can explicitly revoke former member settlement grant');
+select throws_ok(
+  $q$select public.set_settlement_grant_v1(
+    'b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011',
+    true, 1, 3, 2, 'b7400000-0000-4000-8000-000000000008')$q$,
+  '42501', null, 'R4 A4.4: Head cannot re-grant settlement authority to former member');
+reset role;
+
+-- 9D. Explicit Manual Head Succession Workflow (Platform Admin appoints incoming Head & ends outgoing Head)
+update public.students set program_code = 'BSCS' where student_id = '06912335';
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000001', true);
+select is(
+  public.update_org_member('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011', 'leader', true, 3)->>'status',
+  'updated',
+  'R4 succession: Platform Admin appoints incoming Organization Head');
+select is(
+  public.update_org_member('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000002', 'leader', false, 1)->>'status',
+  'updated',
+  'R4 succession: Platform Admin ends outgoing Head authority');
+
+-- Outgoing Head loses all org management, candidate, dispute, and settlement authority
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select ok(not public.can_manage_org('b3000000-0000-4000-8000-000000000001'),
+  'R4 succession: Outgoing Head loses can_manage_org');
+select throws_ok(
+  $q$select public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'R4 succession: Outgoing Head denied Staff candidate discovery');
+select throws_ok(
+  $q$select public.list_review_events_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'R4 succession: Outgoing Head denied dispute review');
+select throws_ok(
+  $q$select public.list_settlement_events_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'R4 succession: Outgoing Head denied settlement authority');
+
+-- Incoming Head manages Staff (retain or revoke) and still cannot mutate org population
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000011', true);
+select ok(public.can_manage_org('b3000000-0000-4000-8000-000000000001'),
+  'R4 succession: Incoming Head immediately gains can_manage_org');
+select is(jsonb_array_length(public.list_organization_people_v1('b3000000-0000-4000-8000-000000000001')), 2,
+  'R4 succession: Incoming Head sees retained existing Staff without automatic expiration');
+select is(
+  public.update_head_staff('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000003', false, 1)->>'status',
+  'updated',
+  'R4 succession: Incoming Head explicitly revokes outgoing Staff');
+select throws_ok(
+  $q$select public.set_organization_population_v2('b3000000-0000-4000-8000-000000000001',
+    '[{"program_code":"BSCS","year_level":2}]'::jsonb)$q$,
+  '42501', null, 'R4 succession: Incoming Head still denied set_organization_population_v2 (Platform Admin exclusive)');
 
 select * from finish();
 rollback;

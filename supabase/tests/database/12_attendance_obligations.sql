@@ -23,12 +23,8 @@ select ok(not has_table_privilege('authenticated','offline_b1_private.a2_obligat
 select ok(not has_function_privilege('anon','public.preview_event_obligations_v2(uuid,integer,integer,text)','EXECUTE'),'anonymous preview denied');
 select ok(not has_function_privilege('service_role','public.freeze_event_obligations_v2(uuid,text)','EXECUTE'),'service role freeze denied');
 set local role authenticated;
-select set_config('request.jwt.claim.sub','a2200000-0000-4000-8000-000000000003',true);
-select throws_ok($t$select public.set_organization_population_v2('a2100000-0000-4000-8000-000000000001','[{"program_code":"BSIT","year_level":1},{"program_code":"OTHER","year_level":3}]'::jsonb)$t$,'42501');
-select set_config('request.jwt.claim.sub','a2200000-0000-4000-8000-000000000004',true);
-select throws_ok($t$select public.set_organization_population_v2('a2100000-0000-4000-8000-000000000001','[{"program_code":"BSIT","year_level":1},{"program_code":"OTHER","year_level":3}]'::jsonb)$t$,'42501');
 select set_config('request.jwt.claim.sub','a2200000-0000-4000-8000-000000000002',true);
-select is(public.set_organization_population_v2('a2100000-0000-4000-8000-000000000001','[{"program_code":"BSIT","year_level":1},{"program_code":"OTHER","year_level":3}]'::jsonb)->'pairs','[{"program_code":"BSIT","year_level":1},{"program_code":"OTHER","year_level":3}]'::jsonb,'Respective Head sets normalized population');
+select throws_ok($t$select public.set_organization_population_v2('a2100000-0000-4000-8000-000000000001','[{"program_code":"BSIT","year_level":1},{"program_code":"OTHER","year_level":3}]'::jsonb)$t$,'42501');
 select throws_ok($t$select public.create_event_obligations_v2('a2100000-0000-4000-8000-000000000001','a2300000-0000-4000-8000-000000000001','A2 synthetic','2090-01-01T09:00:00Z','2090-01-01T14:00:00Z','{"regular":{"mode":"selected","pairs":[{"program_code":"BSIT","year_level":1}]},"officer":{"mode":"all_eligible","pairs":[]}}'::jsonb)$t$,'42501');
 reset role;
 set local role authenticated;
