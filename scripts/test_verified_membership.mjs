@@ -4,16 +4,23 @@ import {setTimeout as sleep} from 'node:timers/promises';
 const assert=(label,x)=>{if(!x)throw Error(label);};
 const check=(label,x)=>{assert(label,x);console.log('ONBOARDING_PASS '+label);};
 const mode=process.argv[2]||'acceptance';
-assert('isolated GitHub-hosted DB',process.env.HNU_DASH_ISOLATED_TEST_DB==='1'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted');
-const args=['exec','-i','supabase_db_hnu-dash-backend','psql','-X','-qAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'];
+const local=process.argv.includes('--disposable-local');
+const github=process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_ENVIRONMENT==='github-hosted';
+assert('isolated test DB',process.env.HNU_DASH_ISOLATED_TEST_DB==='1'&&(github||local));
+const project=local?(process.env.HNU_DASH_DISPOSABLE_PROJECT||'').trim():'hnu-dash-backend';
+assert('valid disposable project',!local||(/^[a-zA-Z0-9_-]+$/.test(project)&&project!=='hnu-dash-backend'));
+const args=['exec','-i','supabase_db_'+project,'psql','-X','-qAt','-v','ON_ERROR_STOP=1','-U','postgres','-d','postgres'];
 const db=(sql,vars={})=>{
  const binds=Object.entries(vars).flatMap(([k,v])=>{assert('parameter name',/^[a-z_]+$/.test(k));return ['-v',k+'='+String(v)];});
  try{return execFileSync('docker',[...args,...binds],{input:sql,encoding:'utf8',timeout:12000,stdio:['pipe','pipe','pipe']}).trim();}catch{throw Error('isolated SQL failed; raw output withheld');}
 };
 const j=(sql,v)=>JSON.parse(db(sql,v)),num=(sql,v)=>Number(db(sql,v));
-const cfg=JSON.parse(execFileSync('./node_modules/.bin/supabase',['status','-o','json'],{encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000}));
+const cli=new URL('../node_modules/.bin/supabase',import.meta.url).pathname;
+const workdir=local&&process.env.HNU_DASH_DISPOSABLE_WORKDIR?process.env.HNU_DASH_DISPOSABLE_WORKDIR:undefined;
+const cfg=JSON.parse(execFileSync(cli,['status','-o','json'],{cwd:workdir,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000}));
 const url=cfg.API_URL,anon=cfg.ANON_KEY||cfg.PUBLISHABLE_KEY,service=cfg.SERVICE_ROLE_KEY||cfg.SECRET_KEY;
-assert('loopback only',/^http:\/\/(localhost|127\.0\.0\.1):54321\/?$/.test(url)&&!!anon&&!!service&&anon!==service);
+const parsedUrl=new URL(url);
+assert('loopback only',['localhost','127.0.0.1'].includes(parsedUrl.hostname)&&(local?/^58\d{3}$/.test(parsedUrl.port):parsedUrl.port==='54321')&&!!anon&&!!service&&anon!==service);
 const legacy={o:'e3100000-0000-4000-8000-000000000001',a:'e3200000-0000-4000-8000-000000000001',t:'e3200000-0000-4000-8000-000000000002',p:'e3200000-0000-4000-8000-000000000003'};
 if(mode==='upgrade-seed'){
  check('B01 pre-upgrade no revision',num("select count(*) from information_schema.columns where table_schema='public' and table_name='organization_memberships' and column_name='revision'")===0);

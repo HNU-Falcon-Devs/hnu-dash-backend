@@ -96,7 +96,7 @@ Unknown organization UUIDs return `42501` for all callers.
 - **Institutional scope (`p_organization_id is null`):** Exposes all `(program_code, year_level)` pairs that currently have at least one active student (`public.students.active = true`). Pairs with only inactive students are omitted.
 - **Organization scope (`p_organization_id` non-null):** Preserves all configured pairs from `offline_b1_private.a2_population` for that organization, including configured pairs with `0` active students. An organization with no configured pairs returns `active_student_count: 0`, `total_pairs: 0`, `pairs: []`.
 - Ordering is deterministic by `program_code COLLATE "C"` ascending, then `year_level` ascending (matching `offline_b1_private.a2_population_json`).
-- **Important:** `active_student_count` reflects active institutional roster population only. It does **not** represent event eligibility, officer resolution, attendance obligations, or frozen `event_roster` membership. Population mutation remains platform-admin controlled via `set_organization_population_v2`.
+- **Important:** `active_student_count` reflects active institutional roster population only. It does **not** represent event eligibility, officer resolution, attendance obligations, or frozen `event_roster` membership. Organization populations are configured by Platform Admin or the respective Organization Head via `set_organization_population_v2`.
 
 **Response shape:**
 

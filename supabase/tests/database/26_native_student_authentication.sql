@@ -1,10 +1,11 @@
--- DASH-AUTH-IMPLEMENTATION-001 (Corrective Revision R2):
--- Covers R1 existing-account continuity & exception process, R2 closed-alpha onboarding
--- compatibility, R3 student-only identity enforcement, R4 idempotent retry & fencing,
--- R5 5-key/14-key contract compatibility, R6 graduated/suspended retirement behavior,
--- and AUTH-R1-01 / AUTH-R1-02 derived organization-population membership boundaries.
+-- DASH-AUTH-IMPLEMENTATION-001 (Corrective Revision R3):
+-- Covers R1 existing-account continuity & mandatory password rotation, R2 closed-alpha
+-- onboarding compatibility, R3 student-only identity enforcement, R4 idempotent retry &
+-- fencing, R5 5-key/14-key contract compatibility, R6 graduated/suspended retirement,
+-- AUTH-R1-01 / AUTH-R1-02 derived organization-population boundaries, and
+-- AUTH-R2-01 / AUTH-R2-02 candidate discovery, Head population config & former-member bounds.
 begin;
-select plan(85);
+select plan(110);
 
 -- ---------------------------------------------------------------------------
 -- Fixtures: Platform Admin, SYCOMP Org + Head, Staff, 2 newly provisioned
@@ -81,7 +82,7 @@ select ok(not has_function_privilege('anon', 'public.service_resolve_login_email
   'anon cannot execute service_resolve_login_email_v1');
 select ok(not has_function_privilege('authenticated', 'public.service_register_provisioned_account_v1(uuid,text,text,uuid,uuid)', 'EXECUTE'),
   'authenticated cannot execute service_register_provisioned_account_v1');
-select ok(not has_function_privilege('authenticated', 'public.service_transition_existing_account_v1(uuid,text,uuid,boolean)', 'EXECUTE'),
+select ok(not has_function_privilege('authenticated', 'public.service_transition_existing_account_v1(uuid,text,uuid)', 'EXECUTE'),
   'authenticated cannot execute service_transition_existing_account_v1');
 select ok(not has_function_privilege('authenticated', 'public.service_list_legacy_account_exceptions_v1(uuid,integer,integer)', 'EXECUTE'),
   'authenticated cannot execute service_list_legacy_account_exceptions_v1');
@@ -279,19 +280,20 @@ select ok(
 -- Non-Platform-Admin cannot transition existing accounts
 select throws_ok(
   $q$select public.service_transition_existing_account_v1(
-    'b1000000-0000-4000-8000-000000000020','06912340','b1000000-0000-4000-8000-000000000002',false)$q$,
+    'b1000000-0000-4000-8000-000000000020','06912340','b1000000-0000-4000-8000-000000000002')$q$,
   '42501', null, 'R1: Org Head denied existing-account transition');
 
 -- Conflicting student_id rejected (never rebinds/merges existing profile)
 select throws_ok(
   $q$select public.service_transition_existing_account_v1(
-    'b1000000-0000-4000-8000-000000000020','06912341','b1000000-0000-4000-8000-000000000001',false)$q$,
+    'b1000000-0000-4000-8000-000000000020','06912341','b1000000-0000-4000-8000-000000000001')$q$,
   '23505', null, 'R1: Refuses to rebind legacy profile to a different student_id');
 
--- Transition ready legacy officer: preserves exact UUID, org membership, and Google HNU identity
+-- Transition ready legacy officer: preserves exact UUID, org membership, and Google HNU identity,
+-- and ALWAYS enforces mandatory password replacement (Owner Account Lifecycle Decision).
 select is(
   public.service_transition_existing_account_v1(
-    'b1000000-0000-4000-8000-000000000020', '06912340', 'b1000000-0000-4000-8000-000000000001', false)->>'hnu_google_preserved',
+    'b1000000-0000-4000-8000-000000000020', '06912340', 'b1000000-0000-4000-8000-000000000001')->>'hnu_google_preserved',
   'true',
   'R1: Transition preserves existing verified HNU Google identity without forcing re-link');
 
@@ -303,15 +305,45 @@ select is(
 -- Explicit safe exception path binds missing student_id onto exact existing UUID
 select is(
   public.service_transition_existing_account_v1(
-    'b1000000-0000-4000-8000-000000000021', '06912341', 'b1000000-0000-4000-8000-000000000001', true)->>'exception_profile_bound',
+    'b1000000-0000-4000-8000-000000000021', '06912341', 'b1000000-0000-4000-8000-000000000001')->>'exception_profile_bound',
   'true',
   'R1: Explicit Platform Admin exception binds missing student_id onto existing UUID');
 reset role;
 
--- Verify preserved org membership & officer workflow on transitioned legacy account
+-- Verify mandatory password replacement before operational access, then preserved org membership
+insert into auth.sessions(id, user_id, created_at, updated_at)
+  values ('b4000000-0000-4000-8000-000000000020', 'b1000000-0000-4000-8000-000000000020',
+          clock_timestamp() + interval '1 second', clock_timestamp() + interval '1 second');
+
 set local role authenticated;
 select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000020', true);
-select ok(public.hnu_verified_user(), 'R1: Transitioned legacy officer retains immediate operational verification');
+select set_config('request.jwt.claims',
+  jsonb_build_object(
+    'sub', 'b1000000-0000-4000-8000-000000000020',
+    'session_id', 'b4000000-0000-4000-8000-000000000020',
+    'iat', extract(epoch from (clock_timestamp() + interval '1 second'))::bigint
+  )::text, true);
+select is(public.my_dash_account_v1()->>'must_change_password', 'true',
+  'R3 lifecycle: Transitioned existing account requires mandatory password replacement');
+select ok(not public.hnu_verified_user(),
+  'R3 lifecycle: Transitioned existing account blocked until password replaced');
+reset role;
+
+update auth.users
+   set encrypted_password = '$2a$10$legacyrotatedhash0000000000000000000000000000000000020'
+ where id = 'b1000000-0000-4000-8000-000000000020';
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000020', true);
+select set_config('request.jwt.claims',
+  jsonb_build_object(
+    'sub', 'b1000000-0000-4000-8000-000000000020',
+    'session_id', 'b4000000-0000-4000-8000-000000000020',
+    'iat', extract(epoch from (clock_timestamp() + interval '1 second'))::bigint
+  )::text, true);
+select is(public.confirm_password_rotated_v1()->>'requires_hnu_google_link', 'false',
+  'R3 lifecycle: Password rotation immediately completes onboarding when HNU Google was preserved');
+select ok(public.hnu_verified_user(), 'R1: Transitioned legacy officer retains operational verification after rotation');
 select is(jsonb_array_length(public.my_account_identity()->'organization_roles'), 1,
   'R1: Transitioned legacy officer retains exact organization membership');
 reset role;
@@ -357,7 +389,7 @@ select is(
     'b1000000-0000-4000-8000-000000000020',
     'b1000000-0000-4000-8000-000000000001',
     'b3000000-0000-4000-8000-000000000001')->>'revoked_sessions')::int,
-  1,
+  2,
   'Assisted recovery revokes all active sessions and re-arms must_change_password');
 reset role;
 
@@ -595,6 +627,173 @@ select is(
   public.update_head_staff('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000011', true, 2)->>'status',
   'account_unavailable',
   'AUTH-R1-02: Org Head cannot reactivate Staff who is no longer in org population');
+
+-- ---------------------------------------------------------------------------
+-- 8. AUTH-R2-01 & AUTH-R2-02: Staff Appointment Candidate Discovery,
+--    Head Population Configuration, and Former-Member Officer Loss & Recovery Bounds
+-- ---------------------------------------------------------------------------
+reset role;
+-- Restore BSCS/2 in sycomp-r1, re-link Elena (06912334, BSCS/3), and bind Head 00000002 to student BSCS/4
+insert into offline_b1_private.a2_population(organization_id, program_code, year_level)
+  values ('b3000000-0000-4000-8000-000000000001', 'BSCS', 2) on conflict do nothing;
+insert into auth.identities(id, provider_id, user_id, identity_data, provider, created_at, updated_at)
+  values ('b2000000-0000-4000-8000-000000000097', 'g-sub-elena-r3', 'b1000000-0000-4000-8000-000000000010',
+          '{"sub":"g-sub-elena-r3","email":"elena.aguiman@hnu.edu.ph","email_verified":true}', 'google', now(), now());
+insert into public.students(student_id, full_name, program_code, year_level, active, institutional_email)
+  values ('06912350', 'SYCOMP Head Student', 'BSCS', 4, true, 'sycomp-head@hnu.edu.ph');
+insert into public.profiles(user_id, student_id)
+  values ('b1000000-0000-4000-8000-000000000002', '06912350');
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000010', true);
+select set_config('request.jwt.claims',
+  jsonb_build_object(
+    'sub', 'b1000000-0000-4000-8000-000000000010',
+    'session_id', 'b4000000-0000-4000-8000-000000000002',
+    'iat', extract(epoch from now())::bigint
+  )::text, true);
+select is(public.sync_hnu_identity_link()->>'onboarding_complete', 'true', 'R3 setup: Elena re-linked for candidate tests');
+
+-- AUTH-R2-01: Platform Admin and respective Head list ONLY own org population candidates
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000001', true);
+select is(
+  (public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000001')->>'total')::int,
+  2,
+  'AUTH-R2-01: Candidate selector returns exclusively own org verified active non-officer members (Elena + inactive Marco)');
+select is(
+  public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000001')->'items'->1->>'inactive_staff_revision',
+  '2',
+  'AUTH-R2-01: Candidate selector exposes inactive_staff_revision for safe reactivation');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  (public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000001', 'Elena')->>'total')::int,
+  1,
+  'AUTH-R2-01: Respective Head searches own org Staff appointment candidates');
+select is(
+  public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000001', 'Elena')->'items'->0->>'verified_email',
+  'elena.aguiman@hnu.edu.ph',
+  'AUTH-R2-01: Candidate item provides verified_email for existing signed-intent Staff appointment');
+select is(
+  (public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000002')->>'total')::int,
+  0,
+  'AUTH-R2-01: Unconfigured organization returns zero candidates');
+
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000003', true);
+select throws_ok(
+  $q$select public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'AUTH-R2-01: Staff denied Staff appointment candidate listing');
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000030', true);
+select throws_ok(
+  $q$select public.list_staff_appointment_candidates_v1('b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'AUTH-R2-01: Outsider denied Staff appointment candidate listing');
+
+-- Respective Head AND Platform Admin may configure organization populations
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.set_organization_population_v2('b3000000-0000-4000-8000-000000000002',
+    '[{"program_code":"BSCS","year_level":4}]'::jsonb)->'pairs',
+  '[{"program_code":"BSCS","year_level":4}]'::jsonb,
+  'R3: Respective Organization Head may configure own organization population');
+select throws_ok(
+  $q$select public.set_organization_population_v2('b3000000-0000-4000-8000-000000000001',
+    '[{"program_code":"BSN","year_level":2}]'::jsonb)$q$,
+  '42501', null, 'R3: Non-admin Head cannot drop own student cohort from non-empty population');
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000003', true);
+select throws_ok(
+  $q$select public.set_organization_population_v2('b3000000-0000-4000-8000-000000000001',
+    '[{"program_code":"BSCS","year_level":3}]'::jsonb)$q$,
+  '42501', null, 'R3: Staff denied organization population configuration');
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000001', true);
+select is(
+  public.set_organization_population_v2('b3000000-0000-4000-8000-000000000002',
+    '[{"program_code":"BSN","year_level":2}]'::jsonb)->'pairs',
+  '[{"program_code":"BSN","year_level":2}]'::jsonb,
+  'R3: Platform Admin retains unrestricted organization population authority');
+
+-- AUTH-R2-02: Student leaving org loses officer eligibility & former-org assisted recovery while preserving account & history
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+do $r3$ begin
+  perform set_config('r3.elena_intent',
+    public.prepare_head_staff_assignment('b3000000-0000-4000-8000-000000000001', 'elena.aguiman@hnu.edu.ph')::text, true);
+end $r3$;
+select is(
+  public.assign_head_staff(
+    'b3000000-0000-4000-8000-000000000001', 'elena.aguiman@hnu.edu.ph',
+    (current_setting('r3.elena_intent')::jsonb->>'request_id')::uuid,
+    current_setting('r3.elena_intent')::jsonb->>'intent_token')->>'status',
+  'assigned',
+  'R3 setup: Elena appointed Staff in SYCOMP from candidate list');
+select lives_ok(
+  $q$select public.assign_event_staff_v2('b5000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000010')$q$,
+  'R3 setup: Elena assigned to SYCOMP event');
+reset role;
+
+-- Seed historical frozen roster & attendance record for Elena before semester roster update
+insert into public.events(id, organization_id, title, starts_at, ends_at, state, policy_version, created_by)
+  values ('b5000000-0000-4000-8000-000000000002', 'b3000000-0000-4000-8000-000000000001',
+          'Historical Finalized Event', now() - interval '2 days', now() - interval '1 day', 'DRAFT', 1,
+          'b1000000-0000-4000-8000-000000000002');
+insert into public.event_roster(event_id, student_id, student_name, program_code, year_level, frozen_at)
+  values ('b5000000-0000-4000-8000-000000000002', '06912334', 'Elena Aguiman', 'BSCS', 3, now());
+insert into public.attendance_records(event_id, student_id, status, required_checkpoint_count, accepted_checkpoint_count)
+  values ('b5000000-0000-4000-8000-000000000002', '06912334', 'PRESENT', 1, 1);
+
+-- Semester roster update: Elena shifts out of BSCS into BSN (leaves SYCOMP population)
+update public.students set program_code = 'BSN', year_level = 3 where student_id = '06912334';
+
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000010', true);
+select set_config('request.jwt.claims',
+  jsonb_build_object(
+    'sub', 'b1000000-0000-4000-8000-000000000010',
+    'session_id', 'b4000000-0000-4000-8000-000000000002',
+    'iat', extract(epoch from now())::bigint
+  )::text, true);
+select ok(public.hnu_verified_user(),
+  'AUTH-R2-02: Student leaving organization retains eligible DASH account');
+select is(jsonb_array_length(public.my_account_identity()->'organization_roles'), 0,
+  'AUTH-R2-02: Student leaving organization immediately loses officer role in my_account_identity');
+select is(jsonb_array_length(public.my_dash_account_v1()->'organization_roles'), 0,
+  'AUTH-R2-02: Student leaving organization immediately loses officer role in my_dash_account_v1');
+select is((public.list_assigned_events_v2()->>'total')::int, 0,
+  'AUTH-R2-02: Former member immediately loses event scanning access in former organization');
+reset role;
+
+-- Former member is strictly outside former organization's assisted-recovery scope even while stale Staff row is active
+update auth.users
+   set encrypted_password = '$2a$10$csprngformerhash00000000000000000000000000000000000010'
+ where id = 'b1000000-0000-4000-8000-000000000010';
+set local role service_role;
+select throws_ok(
+  $q$select public.service_initiate_assisted_recovery_v1(
+    'b1000000-0000-4000-8000-000000000010',
+    'b1000000-0000-4000-8000-000000000002',
+    'b3000000-0000-4000-8000-000000000001')$q$,
+  '42501', null, 'AUTH-R2-02: Former member strictly outside former org assisted-recovery scope');
+select is(
+  public.service_initiate_assisted_recovery_v1(
+    'b1000000-0000-4000-8000-000000000010',
+    'b1000000-0000-4000-8000-000000000001',
+    null)->>'must_change_password',
+  'true',
+  'AUTH-R2-02: Platform Admin retains global assisted-recovery authority');
+reset role;
+
+-- Respective Head can still explicitly revoke former member's Staff status; historical attendance/roster preserved
+set local role authenticated;
+select set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000002', true);
+select is(
+  public.update_head_staff('b3000000-0000-4000-8000-000000000001', 'b1000000-0000-4000-8000-000000000010', false, 1)->>'status',
+  'updated',
+  'AUTH-R2-02: Respective Head can explicitly revoke former member Staff status');
+reset role;
+
+select ok(
+  exists (select 1 from public.event_staff where event_id = 'b5000000-0000-4000-8000-000000000001' and staff_user_id = 'b1000000-0000-4000-8000-000000000010')
+  and exists (select 1 from public.event_roster where event_id = 'b5000000-0000-4000-8000-000000000002' and student_id = '06912334')
+  and exists (select 1 from public.attendance_records where event_id = 'b5000000-0000-4000-8000-000000000002' and student_id = '06912334'),
+  'AUTH-R2-02: Historical event_staff, frozen event_roster, and attendance_records preserved after leaving org');
 
 select * from finish();
 rollback;

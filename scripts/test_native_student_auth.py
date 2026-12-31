@@ -402,7 +402,8 @@ def main():
     assert st_l2_tmp == 200 and decode_jwt(bl2_tmp["access_token"])["sub"] == u2
     assert rpc("hnu_verified_user", jwt=bl2_tmp["access_token"])[2] is False
 
-    # 9. R1 Existing-account continuity transition preserves exact existing UUID and enables Student ID login
+    # 9. R1/R3 Existing-account continuity transition preserves exact existing UUID,
+    #    enables Student ID login, and ALWAYS enforces mandatory password replacement.
     st_leg, _, bleg = req(
         "POST",
         f"{API_URL}/auth/v1/admin/users",
@@ -418,13 +419,18 @@ def main():
             "p_user_id": u_leg,
             "p_student_id": "06912340",
             "p_actor_user_id": admin_id,
-            "p_require_password_rotation": False,
         },
         service=True,
     )
-    assert st_tr == 200 and btr["user_id"] == u_leg and btr["transitioned"] is True
+    assert st_tr == 200 and btr["user_id"] == u_leg and btr["transitioned"] is True and btr["must_change_password"] is True
     st_leg_sid, bl_leg_sid, _ = login_by_student_id("06912340", "LegacyExistingPass#2026!")
     assert st_leg_sid == 200 and decode_jwt(bl_leg_sid["access_token"])["sub"] == u_leg
+    leg_jwt = bl_leg_sid["access_token"]
+    assert rpc("hnu_verified_user", jwt=leg_jwt)[2] is False, "Transitioned legacy account must rotate password first"
+    assert req("PUT", f"{API_URL}/auth/v1/user", {"apikey": ANON_KEY, "Authorization": f"Bearer {leg_jwt}"},
+               {"password": "LegacyRotatedPass#2026!"})[0] == 200
+    st_leg_rot, _, bleg_rot = rpc("confirm_password_rotated_v1", jwt=leg_jwt)
+    assert st_leg_rot == 200 and bleg_rot["rotated"] is True
 
     print(
         json.dumps(

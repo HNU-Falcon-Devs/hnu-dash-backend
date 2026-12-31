@@ -432,6 +432,32 @@ returns boolean language sql stable security definer set search_path = '' as $fn
     );
 $fn$;
 
+-- Authoritative per-organization officer eligibility check (AUTH-R2-02):
+-- Once an organization has a configured student population, a student who leaves
+-- that population loses officer eligibility in that organization while retaining
+-- their otherwise eligible DASH account and all historical attendance/audit records.
+create function identity_private.is_org_officer_eligible(
+  p_organization_id uuid,
+  p_user_id uuid
+)
+returns boolean language plpgsql stable security definer set search_path = '' as $fn$
+begin
+  if p_organization_id is null or p_user_id is null then
+    return false;
+  end if;
+  if not identity_private.is_verified_account(p_user_id) then
+    return false;
+  end if;
+  if exists (select 1 from offline_b1_private.a2_population pop where pop.organization_id = p_organization_id) then
+    if exists (select 1 from identity_private.account_security s where s.user_id = p_user_id)
+       or identity_private.resolved_student_id(p_user_id) is not null then
+      return identity_private.user_in_org_population(p_organization_id, p_user_id);
+    end if;
+  end if;
+  return true;
+end;
+$fn$;
+
 revoke all on function identity_private.unique_hnu_email(text, uuid),
   identity_private.session_fenced_ok(uuid, timestamptz),
   identity_private.resolved_hnu_email(uuid),
@@ -439,7 +465,8 @@ revoke all on function identity_private.unique_hnu_email(text, uuid),
   identity_private.is_verified_account(uuid),
   identity_private.resolved_student_id(uuid),
   identity_private.student_in_org_population(uuid, text),
-  identity_private.user_in_org_population(uuid, uuid)
+  identity_private.user_in_org_population(uuid, uuid),
+  identity_private.is_org_officer_eligible(uuid, uuid)
   from public, anon, authenticated, service_role;
 
 -- =============================================================================
@@ -500,6 +527,7 @@ begin
        and m.role = 'leader'
        and m.active
        and o.active
+       and identity_private.is_org_officer_eligible(p_organization_id, p_actor_user_id)
   );
 end;
 $fn$;
@@ -622,8 +650,7 @@ $fn$;
 create function public.service_transition_existing_account_v1(
   p_user_id uuid,
   p_student_id text,
-  p_actor_user_id uuid,
-  p_require_password_rotation boolean default true
+  p_actor_user_id uuid
 )
 returns jsonb language plpgsql security definer set search_path = '' as $fn$
 declare
@@ -729,15 +756,19 @@ begin
     update public.profiles set student_id = v_raw_sid where user_id = p_user_id and student_id is null;
   end if;
 
+  -- Owner Account Lifecycle Decision: mandatory password replacement ALWAYS applies
+  -- to transitioned existing accounts (zero bypass parameter), and prior sessions are fenced.
+  delete from auth.refresh_tokens where user_id = p_user_id::text;
+  delete from auth.sessions where user_id = p_user_id;
+
   insert into identity_private.account_security(
     user_id, account_kind, login_identifier, display_name,
     must_change_password, initial_pw_hash_digest,
-    password_changed_at, provisioned_by, created_at, updated_at
+    password_changed_at, session_valid_after, provisioned_by, created_at, updated_at
   ) values (
     p_user_id, 'student', v_norm_id, btrim(v_student.full_name),
-    coalesce(p_require_password_rotation, true), v_digest,
-    case when coalesce(p_require_password_rotation, true) then null else v_ts end,
-    p_actor_user_id, v_ts, v_ts
+    true, v_digest,
+    null, v_ts, p_actor_user_id, v_ts, v_ts
   );
 
   if v_google_count = 1 and v_gid is not null and v_google_email is not null then
@@ -759,7 +790,7 @@ begin
     'user_id', p_user_id,
     'login_identifier', v_norm_id,
     'display_name', btrim(v_student.full_name),
-    'must_change_password', coalesce(p_require_password_rotation, true),
+    'must_change_password', true,
     'hnu_google_preserved', (v_google_count = 1 and v_gid is not null),
     'exception_profile_bound', (v_existing_profile_sid is null)
   );
@@ -904,6 +935,7 @@ begin
     raise exception 'Target provisioned account not found' using errcode = '22023';
   end if;
 
+  -- Former members are strictly outside the former organization's assisted-recovery scope.
   if not exists (select 1 from public.platform_admins a where a.user_id = p_actor_user_id) then
     select s.student_id into v_target_sid
       from public.profiles p
@@ -911,13 +943,7 @@ begin
      where p.user_id = p_target_user_id
        and s.active
        and lower(s.student_id) = v_acc.login_identifier;
-    if not identity_private.student_in_org_population(p_organization_id, v_target_sid)
-       and not exists (
-         select 1 from public.organization_memberships m
-          where m.organization_id = p_organization_id
-            and m.user_id = p_target_user_id
-            and m.active
-       ) then
+    if not identity_private.student_in_org_population(p_organization_id, v_target_sid) then
       raise exception 'Assisted recovery outside organization scope' using errcode = '42501';
     end if;
   end if;
@@ -964,14 +990,14 @@ $fn$;
 
 revoke all on function public.can_authorize_account_provisioning_v1(uuid, uuid),
   public.service_register_provisioned_account_v1(uuid, text, text, uuid, uuid),
-  public.service_transition_existing_account_v1(uuid, text, uuid, boolean),
+  public.service_transition_existing_account_v1(uuid, text, uuid),
   public.service_list_legacy_account_exceptions_v1(uuid, integer, integer),
   public.service_resolve_login_email_v1(text),
   public.service_initiate_assisted_recovery_v1(uuid, uuid, uuid)
   from public, anon, authenticated;
 grant execute on function public.can_authorize_account_provisioning_v1(uuid, uuid),
   public.service_register_provisioned_account_v1(uuid, text, text, uuid, uuid),
-  public.service_transition_existing_account_v1(uuid, text, uuid, boolean),
+  public.service_transition_existing_account_v1(uuid, text, uuid),
   public.service_list_legacy_account_exceptions_v1(uuid, integer, integer),
   public.service_resolve_login_email_v1(text),
   public.service_initiate_assisted_recovery_v1(uuid, uuid, uuid)
@@ -1489,7 +1515,8 @@ begin
         into roles
         from public.organization_memberships m
         join public.organizations o on o.id = m.organization_id
-       where m.user_id = uid and m.active and o.active;
+       where m.user_id = uid and m.active and o.active
+         and identity_private.is_org_officer_eligible(m.organization_id, uid);
 
       v_sid := identity_private.resolved_student_id(uid);
       if v_sid is not null then
@@ -1519,7 +1546,8 @@ begin
       into roles
       from public.organization_memberships m
       join public.organizations o on o.id = m.organization_id
-     where m.user_id = uid and m.active and o.active;
+     where m.user_id = uid and m.active and o.active
+       and identity_private.is_org_officer_eligible(m.organization_id, uid);
   end if;
   if identity_private.unique_auth_email(v_email, uid) then
     select jsonb_build_object('student_id', s.student_id, 'full_name', s.full_name,
@@ -1596,7 +1624,8 @@ begin
       into v_roles
       from public.organization_memberships m
       join public.organizations o on o.id = m.organization_id
-     where m.user_id = uid and m.active and o.active;
+     where m.user_id = uid and m.active and o.active
+       and identity_private.is_org_officer_eligible(m.organization_id, uid);
 
     v_sid := identity_private.resolved_student_id(uid);
     if v_sid is not null then
@@ -1635,9 +1664,197 @@ revoke all on function public.my_dash_account_v1() from public, anon, authentica
 grant execute on function public.my_dash_account_v1() to authenticated;
 
 -- =============================================================================
--- 6. Decouple legacy operational & attendance functions from inline @hnu.edu.ph
---    and students.institutional_email assumptions
+-- 6. Organization population management, Staff appointment candidate discovery,
+--    and decoupling of legacy operational & attendance functions
 -- =============================================================================
+
+create or replace function public.can_manage_org(org_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $fn$
+  select public.hnu_verified_user() and (
+    public.is_platform_admin() or exists (
+      select 1 from public.organization_memberships m
+      join public.organizations o on o.id = m.organization_id
+      where m.organization_id = org_id and m.user_id = auth.uid()
+        and m.role = 'leader' and m.active and o.active
+        and identity_private.is_org_officer_eligible(org_id, auth.uid())
+    )
+  );
+$fn$;
+
+create or replace function public.can_view_org(org_id uuid)
+returns boolean language sql stable security definer set search_path = '' as $fn$
+  select public.hnu_verified_user() and (
+    public.is_platform_admin() or exists (
+      select 1 from public.organization_memberships m
+      join public.organizations o on o.id = m.organization_id
+      where m.organization_id = org_id and m.user_id = auth.uid()
+        and m.active and o.active
+        and identity_private.is_org_officer_eligible(org_id, auth.uid())
+    )
+  );
+$fn$;
+
+-- Owner decision (R3): Platform Admin AND respective Organization Heads may configure
+-- organization populations. Non-Platform-Admin Heads who have a bound student record
+-- must keep their own (program_code, year_level) inside a non-empty population.
+create or replace function public.set_organization_population_v2(p_organization_id uuid, p_pairs jsonb)
+returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '250ms' as $fn$
+declare
+  pairs jsonb;
+  v_is_admin boolean := public.is_platform_admin();
+  v_head_sid text;
+  v_head_prog text;
+  v_head_year smallint;
+begin
+  if p_organization_id is null then
+    raise exception 'Organization identifier required' using errcode = '22023';
+  end if;
+  if not v_is_admin and not public.can_manage_org(p_organization_id) then
+    raise exception 'Population not permitted' using errcode = '42501';
+  end if;
+  perform offline_b1_private.entry_manager_org(p_organization_id, true);
+  v_is_admin := public.is_platform_admin();
+  if not v_is_admin and not public.can_manage_org(p_organization_id) then
+    raise exception 'Population not permitted' using errcode = '42501';
+  end if;
+  perform 1 from public.organizations where id = p_organization_id for update;
+  pairs := offline_b1_private.a2_pairs(p_pairs);
+
+  if not v_is_admin and jsonb_array_length(pairs) > 0 then
+    v_head_sid := identity_private.resolved_student_id(auth.uid());
+    if v_head_sid is not null then
+      select s.program_code, s.year_level into v_head_prog, v_head_year
+        from public.students s where s.student_id = v_head_sid and s.active;
+      if v_head_prog is null or not (
+        pairs @> jsonb_build_array(jsonb_build_object('program_code', v_head_prog, 'year_level', v_head_year))
+      ) then
+        raise exception 'Organization population must include the managing Head student cohort'
+          using errcode = '42501';
+      end if;
+    end if;
+  end if;
+
+  delete from offline_b1_private.a2_population where organization_id = p_organization_id;
+  insert into offline_b1_private.a2_population
+    select p_organization_id, x->>'program_code', (x->>'year_level')::smallint
+      from jsonb_array_elements(pairs) x;
+  return jsonb_build_object('obligation_version', 2, 'organization_id', p_organization_id, 'pairs', pairs);
+end;
+$fn$;
+
+-- Organization-specific Staff appointment candidate selector for Web & Mobile (AUTH-R2-01).
+-- Reads exclusively from the single authoritative student masterlist intersected with the
+-- organization's configured a2_population; never exposes students outside the organization.
+create function public.list_staff_appointment_candidates_v1(
+  p_organization_id uuid,
+  p_search text default null,
+  p_limit integer default 100,
+  p_offset integer default 0
+)
+returns jsonb language plpgsql stable security definer set search_path = '' as $fn$
+declare
+  v_search text := null;
+  v_result jsonb;
+begin
+  perform offline_b1_private.a42_read_committed();
+
+  if p_organization_id is null
+     or p_limit is null or p_limit not between 1 and 100
+     or p_offset is null or p_offset < 0 then
+    raise exception 'Invalid Staff candidate request' using errcode = '22023';
+  end if;
+
+  if p_search is not null then
+    if octet_length(p_search) > 1024 then
+      raise exception 'Invalid Staff candidate request' using errcode = '22023';
+    end if;
+    v_search := nullif(btrim(p_search, E' \t\r\n'), '');
+    if v_search is not null and length(v_search) > 160 then
+      raise exception 'Invalid Staff candidate request' using errcode = '22023';
+    end if;
+  end if;
+
+  if not public.can_manage_org(p_organization_id)
+     or not exists (select 1 from public.organizations o where o.id = p_organization_id and o.active) then
+    raise exception 'Staff candidates unavailable' using errcode = '42501';
+  end if;
+
+  with eligible as materialized (
+    select
+      p.user_id,
+      s.student_id,
+      btrim(s.full_name) as full_name,
+      s.program_code,
+      s.year_level,
+      identity_private.resolved_hnu_email(p.user_id) as verified_email,
+      (
+        select m.revision
+          from public.organization_memberships m
+         where m.organization_id = p_organization_id
+           and m.user_id = p.user_id
+           and m.role = 'staff'
+           and not m.active
+      ) as inactive_staff_revision
+    from public.students s
+    join offline_b1_private.a2_population pop
+      on pop.organization_id = p_organization_id
+     and pop.program_code = s.program_code
+     and pop.year_level = s.year_level
+    join public.profiles p on p.student_id = s.student_id
+    where s.active
+      and p.user_id <> auth.uid()
+      and identity_private.is_verified_account(p.user_id)
+      and identity_private.resolved_student_id(p.user_id) = s.student_id
+      and identity_private.resolved_hnu_email(p.user_id) is not null
+      and not exists (
+        select 1 from public.organization_memberships m
+         where m.organization_id = p_organization_id
+           and m.user_id = p.user_id
+           and (m.active or m.role = 'leader')
+      )
+      and (
+        v_search is null
+        or strpos(lower(s.student_id), lower(v_search)) > 0
+        or strpos(lower(s.full_name), lower(v_search)) > 0
+      )
+  ),
+  page as (
+    select *
+      from eligible e
+     order by e.student_id collate "C", e.user_id
+     limit p_limit offset p_offset
+  )
+  select jsonb_build_object(
+    'organization_id', p_organization_id,
+    'total', (select count(*) from eligible),
+    'items', coalesce((
+      select jsonb_agg(
+        jsonb_build_object(
+          'user_id', pg.user_id,
+          'student_id', pg.student_id,
+          'full_name', pg.full_name,
+          'program_code', pg.program_code,
+          'year_level', pg.year_level,
+          'verified_email', pg.verified_email,
+          'inactive_staff_revision', case
+            when pg.inactive_staff_revision is not null then pg.inactive_staff_revision::text
+            else null
+          end
+        )
+        order by pg.student_id collate "C", pg.user_id
+      )
+      from page pg
+    ), '[]'::jsonb)
+  ) into v_result;
+
+  return v_result;
+end;
+$fn$;
+
+revoke all on function public.list_staff_appointment_candidates_v1(uuid, text, integer, integer)
+  from public, anon, authenticated, service_role;
+grant execute on function public.list_staff_appointment_candidates_v1(uuid, text, integer, integer)
+  to authenticated;
 
 create or replace function public.assign_event_staff(eid uuid, staff_uid uuid)
 returns uuid language plpgsql security definer set search_path = ''
@@ -1669,7 +1886,7 @@ begin
     join auth.users u on u.id = m.user_id
    where m.organization_id = ev.organization_id
      and m.user_id = staff_uid and m.role = 'staff' and m.active
-     and identity_private.is_verified_account(m.user_id)
+     and identity_private.is_org_officer_eligible(ev.organization_id, m.user_id)
    for share of m;
   if not found then
     raise exception 'Target account is not an active verified organization Staff member'
@@ -1699,6 +1916,7 @@ begin
     join public.organizations o on o.id = m.organization_id
     where m.organization_id = org_id and m.user_id = actor
       and m.role = 'leader' and m.active and o.active
+      and identity_private.is_org_officer_eligible(org_id, actor)
     for share of m, o;
   return found;
 end;
@@ -1714,7 +1932,7 @@ declare
   assignment uuid;
 begin
   perform 1 from auth.users u
-    where u.id = actor and identity_private.is_verified_account(actor)
+    where u.id = actor and identity_private.is_org_officer_eligible(p_org_id, actor)
     for share;
   if not found then
     raise exception 'Offline evidence not permitted' using errcode = '42501';
@@ -1740,7 +1958,7 @@ as $fn$
 declare actor uuid := auth.uid();
 begin
   perform 1 from auth.users u
-    where u.id = actor and identity_private.is_verified_account(actor)
+    where u.id = actor and identity_private.is_org_officer_eligible(org_id, actor)
     for share;
   if not found then return false; end if;
   perform 1 from public.organization_memberships m
@@ -1761,7 +1979,7 @@ language sql stable set search_path = '' as $fn$
   join public.organization_memberships m on m.organization_id = o.id and m.user_id = a.staff_user_id
     and m.active and m.role = 'staff'
   join auth.users u on u.id = a.staff_user_id
-    and identity_private.is_verified_account(a.staff_user_id)
+    and identity_private.is_org_officer_eligible(ev.organization_id, a.staff_user_id)
   left join offline_b1_private.preparations p on p.assignment_id = a.id
   where a.event_id = ev.id and a.revoked_at is null;
 $fn$;
@@ -1776,7 +1994,7 @@ begin
     raise exception 'Staff assignment closed for this event state' using errcode = '55000';
   end if;
   perform 1 from auth.users u
-    where u.id = p_staff_user_id and identity_private.is_verified_account(p_staff_user_id)
+    where u.id = p_staff_user_id and identity_private.is_org_officer_eligible(ev.organization_id, p_staff_user_id)
     for share;
   if not found then
     raise exception 'Target account is not active verified organization Staff' using errcode = '22023';
@@ -1812,6 +2030,7 @@ begin
     join public.organization_memberships m on m.organization_id = o.id and m.user_id = a.staff_user_id
       and m.active and m.role = 'staff'
     where a.staff_user_id = actor and a.revoked_at is null
+      and identity_private.is_org_officer_eligible(o.id, actor)
   ), page as (
     select * from scoped s order by s.starts_at desc, s.event_id limit p_limit offset p_offset
   )
@@ -1830,7 +2049,7 @@ begin
     raise exception 'Forbidden' using errcode = '42501';
   end if;
   perform 1 from auth.users u
-    where u.id = a and identity_private.is_verified_account(a)
+    where u.id = a and identity_private.is_org_officer_eligible(o, a)
     for share nowait;
   if not found then raise exception 'Forbidden' using errcode = '42501'; end if;
   perform 1 from public.organizations org where org.id = o and org.active for share nowait;
@@ -1884,7 +2103,7 @@ begin
     left join public.students s on s.student_id = offline_b1_private.a42_identity(m.user_id)
     where m.organization_id = p_organization_id and m.active and m.role = 'staff'
       and case when p_purpose = 'event' then
-        identity_private.is_verified_account(m.user_id)
+        identity_private.is_org_officer_eligible(p_organization_id, m.user_id)
         and not exists (select 1 from public.event_staff a where a.event_id = p_event_id
           and a.staff_user_id = m.user_id and a.revoked_at is null)
       else m.user_id <> auth.uid() and s.student_id <> head_student end
@@ -1908,6 +2127,7 @@ begin
     select from public.organization_memberships m
     join public.organizations o on o.id = m.organization_id and o.active
     where m.organization_id = p_organization_id and m.user_id = auth.uid() and m.active
+      and identity_private.is_org_officer_eligible(p_organization_id, auth.uid())
   ) then
     raise exception 'Organization unavailable' using errcode = '42501';
   end if;
@@ -1922,7 +2142,7 @@ begin
     join auth.users u on u.id = m.user_id
     left join public.students s on s.student_id = offline_b1_private.a42_identity(m.user_id)
     where m.organization_id = p_organization_id and m.active
-      and identity_private.is_verified_account(m.user_id)
+      and identity_private.is_org_officer_eligible(p_organization_id, m.user_id)
     order by m.role, m.user_id limit p_limit offset p_offset
   ) page;
   return result;
@@ -2114,7 +2334,8 @@ begin
     perform 1 from public.platform_admins where user_id = i.issuer for share;
   else
     perform 1 from public.organization_memberships where organization_id = i.organization_id
-      and user_id = i.issuer and role = 'leader' and active and revision = i.head_revision for share;
+      and user_id = i.issuer and role = 'leader' and active and revision = i.head_revision
+      and identity_private.is_org_officer_eligible(i.organization_id, i.issuer) for share;
   end if;
   return found;
 end;
