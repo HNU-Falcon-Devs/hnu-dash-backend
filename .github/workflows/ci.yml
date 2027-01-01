@@ -243,6 +243,13 @@ jobs:
         run: |
           npm run supabase -- db reset
           python3 scripts/test_a45_reporting.py runtime
+      - name: Verify Stage 2 operational contracts, authority separation and concurrency
+        env:
+          HNU_DASH_ISOLATED_TEST_DB: '1'
+        run: |
+          python3 -m py_compile scripts/test_stage2_operational_contracts.py
+          npm run supabase -- db reset
+          python3 scripts/test_stage2_operational_contracts.py
       - name: Verify Staff invitation API and competing activation
         env:
           HNU_DASH_ISOLATED_TEST_DB: "1"
