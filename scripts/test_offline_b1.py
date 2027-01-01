@@ -9,11 +9,20 @@ import time
 
 if os.getenv("HNU_DASH_ISOLATED_TEST_DB") != "1":
     raise SystemExit("Refusing non-isolated database access")
+_disposable_project = os.getenv("HNU_DASH_DISPOSABLE_PROJECT", "").strip()
+if _disposable_project:
+    if _disposable_project == "hnu-dash-backend" or not all(
+        c.isalnum() or c in "-_" for c in _disposable_project
+    ):
+        raise SystemExit("Invalid HNU_DASH_DISPOSABLE_PROJECT")
+    DB_CONTAINER = f"supabase_db_{_disposable_project}"
+else:
+    DB_CONTAINER = "supabase_db_hnu-dash-backend"
 names = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], check=True,
                        text=True, capture_output=True).stdout.splitlines()
-if names.count("supabase_db_hnu-dash-backend") != 1:
+if names.count(DB_CONTAINER) != 1:
     raise SystemExit("Expected exactly one isolated HNU DASH database")
-PSQL = ["docker", "exec", "-i", "supabase_db_hnu-dash-backend", "psql",
+PSQL = ["docker", "exec", "-i", DB_CONTAINER, "psql",
         "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres"]
 
 

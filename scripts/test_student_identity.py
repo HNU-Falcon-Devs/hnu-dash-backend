@@ -5,12 +5,21 @@ import subprocess
 import sys
 import time
 
-if not (os.getenv("HNU_DASH_ISOLATED_TEST_DB") == "1"
-        and os.getenv("GITHUB_ACTIONS") == "true"
-        and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"):
-    raise SystemExit("A1a tests require the isolated GitHub-hosted test database")
+_disposable = os.getenv("HNU_DASH_DISPOSABLE_PROJECT", "").strip()
+_github = (
+    os.getenv("GITHUB_ACTIONS") == "true"
+    and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+)
+if os.getenv("HNU_DASH_ISOLATED_TEST_DB") != "1" or not (_github or _disposable):
+    raise SystemExit("A1a tests require the isolated test database")
+if _disposable:
+    if _disposable == "hnu-dash-backend" or not all(c.isalnum() or c in "-_" for c in _disposable):
+        raise SystemExit("Invalid HNU_DASH_DISPOSABLE_PROJECT")
+    DB_CONTAINER = f"supabase_db_{_disposable}"
+else:
+    DB_CONTAINER = "supabase_db_hnu-dash-backend"
 
-PSQL = ["docker", "exec", "-i", "supabase_db_hnu-dash-backend", "psql",
+PSQL = ["docker", "exec", "-i", DB_CONTAINER, "psql",
         "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres"]
 ADMIN = "a1a20000-0000-4000-8000-000000000001"
 STUDENT = "a1a20000-0000-4000-8000-000000000002"

@@ -10,6 +10,12 @@ insert into public.platform_admins(user_id) values('a1b00000-0000-4000-8000-0000
 insert into public.organizations(id,slug,name) values
  ('a1b10000-0000-4000-8000-000000000001','a1b-one','A1b synthetic one'),
  ('a1b10000-0000-4000-8000-000000000002','a1b-two','A1b synthetic two');
+insert into offline_b1_private.a2_population(organization_id,program_code,year_level) values
+ ('a1b10000-0000-4000-8000-000000000001','BSCS',3);
+insert into public.students(student_id,full_name,program_code,year_level,active,institutional_email) values
+ ('A1B-0003','A1b Staff Student','BSCS',3,true,'a1b-staff@hnu.edu.ph');
+insert into public.profiles(user_id,student_id) values
+ ('a1b00000-0000-4000-8000-000000000003','A1B-0003');
 insert into public.organization_memberships(organization_id,user_id,role,granted_by) values
  ('a1b10000-0000-4000-8000-000000000001','a1b00000-0000-4000-8000-000000000002','leader','a1b00000-0000-4000-8000-000000000001'),
  ('a1b10000-0000-4000-8000-000000000001','a1b00000-0000-4000-8000-000000000004','leader','a1b00000-0000-4000-8000-000000000001'),
