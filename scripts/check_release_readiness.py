@@ -295,14 +295,11 @@ def run_readonly_json(
     sql: str,
     env: Mapping[str, str] | None = None,
     passfile: str | None = None,
+    allow_remote: bool = False,
 ) -> Any:
     """Execute a single SQL query inside an explicit read-only transaction."""
     effective_env = os.environ if env is None else env
-    specs = _extract_target_specs(dsn, effective_env)
-    if specs is None:
-        raise PreflightError("invalid_target_dsn")
-    if specs[4]:
-        raise PreflightError(PASSWORD_DENIED_ERROR)
+    classify_target(dsn, allow_remote=allow_remote, env=effective_env)
 
     run_env = dict(effective_env)
     validated_passfile = _validate_passfile(passfile)
@@ -660,7 +657,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         passfile = _validate_passfile(args.passfile)
         target_class = classify_target(args.dsn, allow_remote=args.allow_remote)
-        snapshot = run_readonly_json(args.dsn, PREFLIGHT_SQL, passfile=passfile)
+        snapshot = run_readonly_json(
+            args.dsn,
+            PREFLIGHT_SQL,
+            passfile=passfile,
+            allow_remote=args.allow_remote,
+        )
     except PreflightError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

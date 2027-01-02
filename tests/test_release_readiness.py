@@ -275,10 +275,7 @@ class ConfidentialityAndEvaluationTests(unittest.TestCase):
             stderr="",
         )
         sql = "SELECT jsonb_build_object('ok', true)::text;"
-        dsn = (
-            "postgresql://127.0.0.1:54322/postgres"
-            "?options=-c%20default_transaction_read_only%3Doff"
-        )
+        dsn = "postgresql://127.0.0.1:54322/postgres"
         with mock.patch.object(cr.subprocess, "run", return_value=fake_proc) as run_mock:
             result = cr.run_readonly_json(
                 dsn,
@@ -301,6 +298,15 @@ class ConfidentialityAndEvaluationTests(unittest.TestCase):
         self.assertTrue(called_input.startswith("BEGIN TRANSACTION READ ONLY;\n"))
         self.assertIn("SELECT jsonb_build_object('ok', true)::text;", called_input)
         self.assertTrue(called_input.endswith("\nROLLBACK;\n"))
+
+        with mock.patch.object(cr.subprocess, "run") as run_mock:
+            with self.assertRaises(cr.PreflightError) as ctx:
+                cr.run_readonly_json(
+                    "postgresql://127.0.0.1:54322/postgres?options=-c%20default_transaction_read_only%3Doff",
+                    sql,
+                )
+        self.assertEqual(str(ctx.exception), "unsafe_connection_options")
+        run_mock.assert_not_called()
 
     def test_readonly_transaction_sql_error_and_invalid_json_handling(self) -> None:
         dsn = "postgresql://127.0.0.1:54322/postgres"
@@ -410,6 +416,96 @@ class ConfidentialityAndEvaluationTests(unittest.TestCase):
                 err_msg = str(ctx.exception)
                 for leak in ("Sup3rS3cret", "admin", "127.0.0.1", "password"):
                     self.assertNotIn(leak, err_msg)
+
+    def test_run_readonly_json_enforces_target_authorization_fail_closed(self) -> None:
+        denied_cases = [
+            ("postgresql://user@db.example.supabase.co:5432/postgres", False, {}),
+            ("host=db.example.supabase.co port=5432 dbname=postgres", False, {}),
+            ("hostaddr=203.0.113.10 dbname=postgres", False, {}),
+            ("postgresql:///postgres?hostaddr=10.0.0.5", False, {}),
+            ("service=prod", False, {}),
+            ("postgresql:///postgres?service=prod", False, {}),
+            ("dbname=postgres", False, {"PGHOST": "db.example.supabase.co"}),
+            ("dbname=postgres", False, {"PGHOSTADDR": "198.51.100.7"}),
+            ("dbname=postgres", False, {"PGSERVICE": "prod"}),
+            (
+                "postgresql://postgres@127.0.0.1:54322/postgres",
+                False,
+                {"PGHOSTADDR": "198.51.100.7"},
+            ),
+            (
+                "postgresql://postgres@127.0.0.1:54322/postgres",
+                False,
+                {"PGSERVICE": "prod"},
+            ),
+            ("postgresql://user@db.example.supabase.co:5432/postgres", True, {}),
+            (
+                "postgresql://user@db.example.supabase.co:5432/postgres",
+                False,
+                {cr.ALLOW_REMOTE_ENV: "1"},
+            ),
+        ]
+        for dsn, allow_remote, env in denied_cases:
+            with self.subTest(dsn=dsn, allow_remote=allow_remote, env=env):
+                with mock.patch.object(cr.subprocess, "run") as run_mock:
+                    with self.assertRaises(cr.PreflightError) as ctx:
+                        cr.run_readonly_json(
+                            dsn,
+                            "SELECT '{}'::text;",
+                            env=env,
+                            allow_remote=allow_remote,
+                        )
+                self.assertIn("remote_target_denied", str(ctx.exception))
+                run_mock.assert_not_called()
+                for leak in (
+                    "db.example.supabase.co",
+                    "203.0.113.10",
+                    "10.0.0.5",
+                    "198.51.100.7",
+                    "prod",
+                ):
+                    self.assertNotIn(leak, str(ctx.exception))
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["psql"],
+            returncode=0,
+            stdout=json.dumps(_make_snapshot()) + "\n",
+            stderr="",
+        )
+        remote_dsn = "postgresql://user@db.example.supabase.co:5432/postgres"
+        with mock.patch.object(cr.subprocess, "run", return_value=fake_proc) as run_mock:
+            result = cr.run_readonly_json(
+                remote_dsn,
+                "SELECT '{}'::text;",
+                env={cr.ALLOW_REMOTE_ENV: "1"},
+                allow_remote=True,
+            )
+        self.assertIsInstance(result, dict)
+        run_mock.assert_called_once()
+        self.assertEqual(
+            run_mock.call_args.kwargs["env"]["PGOPTIONS"],
+            "-c default_transaction_read_only=on",
+        )
+        self.assertTrue(
+            run_mock.call_args.kwargs["input"].startswith("BEGIN TRANSACTION READ ONLY;\n")
+        )
+        self.assertTrue(run_mock.call_args.kwargs["input"].endswith("\nROLLBACK;\n"))
+
+        with mock.patch.dict(cr.os.environ, {cr.ALLOW_REMOTE_ENV: "1"}, clear=False):
+            with mock.patch.object(cr.subprocess, "run", return_value=fake_proc) as run_mock:
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    code = cr.main([
+                        "--dsn",
+                        remote_dsn,
+                        "--allow-remote",
+                        "--json",
+                    ])
+        self.assertEqual(code, 0)
+        run_mock.assert_called_once()
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["target_class"], "remote_authorized")
+        self.assertEqual(payload["overall"], "PASS")
 
     def test_json_and_text_output_contain_aggregate_counts_only(self) -> None:
         snap = _make_snapshot()
