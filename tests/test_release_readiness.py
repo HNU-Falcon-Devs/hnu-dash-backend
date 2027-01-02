@@ -391,6 +391,26 @@ class ConfidentialityAndEvaluationTests(unittest.TestCase):
                 self.assertIn("invalid_passfile", stderr.getvalue())
                 run_mock.assert_not_called()
 
+    def test_run_readonly_json_rejects_malformed_password_bearing_dsns_fail_closed(
+        self,
+    ) -> None:
+        malformed_cases = [
+            "postgresql://admin:Sup3rS3cret!@127.0.0.1:notaport/postgres",
+            "postgresql://admin:Sup3rS3cret!@127.0.0.1:54322/postgres\n",
+            "host='unterminated user=admin password=Sup3rS3cret! dbname=postgres",
+            "host=127.0.0.1 user=admin password=Sup3rS3cret! trailingtoken",
+        ]
+        for bad_dsn in malformed_cases:
+            with self.subTest(dsn=bad_dsn):
+                with mock.patch.object(cr.subprocess, "run") as run_mock:
+                    with self.assertRaises(cr.PreflightError) as ctx:
+                        cr.run_readonly_json(bad_dsn, "SELECT '{}'::text;")
+                self.assertEqual(str(ctx.exception), "invalid_target_dsn")
+                run_mock.assert_not_called()
+                err_msg = str(ctx.exception)
+                for leak in ("Sup3rS3cret", "admin", "127.0.0.1", "password"):
+                    self.assertNotIn(leak, err_msg)
+
     def test_json_and_text_output_contain_aggregate_counts_only(self) -> None:
         snap = _make_snapshot()
         with mock.patch.object(cr, "run_readonly_json", return_value=snap):

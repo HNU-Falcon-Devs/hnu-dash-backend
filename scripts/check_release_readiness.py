@@ -299,7 +299,9 @@ def run_readonly_json(
     """Execute a single SQL query inside an explicit read-only transaction."""
     effective_env = os.environ if env is None else env
     specs = _extract_target_specs(dsn, effective_env)
-    if specs is not None and specs[4]:
+    if specs is None:
+        raise PreflightError("invalid_target_dsn")
+    if specs[4]:
         raise PreflightError(PASSWORD_DENIED_ERROR)
 
     run_env = dict(effective_env)
