@@ -20,6 +20,12 @@ forward migration introduces them.
 
 ## Target restrictions
 
+* Command-line DSNs must not contain inline passwords. URI userinfo passwords
+  (`user:pass@`), URI `?password=...` parameters, and libpq `password=...`
+  parameters are rejected fail-closed with exit code `2`
+  (`dsn_password_denied`). Use standard libpq password-file authentication via
+  `PGPASSFILE`, `--passfile`, DSN `passfile=...`, or `~/.pgpass`
+  (`chmod 0600`).
 * Every query executes inside an explicit
   `BEGIN TRANSACTION READ ONLY; ... ROLLBACK;` block via `psql -f -` with
   `ON_ERROR_STOP=1` and `PGOPTIONS=-c default_transaction_read_only=on`
@@ -49,8 +55,12 @@ forward migration introduces them.
 ## Usage
 
 ```bash
-# Default local disposable Supabase database
+# Default local disposable Supabase database (passwordless DSN; uses libpq passfile/PGPASSFILE if required)
 python3 scripts/check_release_readiness.py
+
+# Explicit libpq password file (chmod 0600)
+PGPASSFILE=/path/to/dash.pgpass python3 scripts/check_release_readiness.py
+python3 scripts/check_release_readiness.py --passfile /path/to/dash.pgpass
 
 # Machine-readable JSON output
 python3 scripts/check_release_readiness.py --json

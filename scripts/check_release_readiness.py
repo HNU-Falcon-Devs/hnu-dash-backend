@@ -5,10 +5,13 @@ Runs strictly read-only SELECT queries via psql inside an explicit
 ``BEGIN TRANSACTION READ ONLY; ... ROLLBACK;`` transaction with
 ``PGOPTIONS=-c default_transaction_read_only=on`` (overwriting caller
 ``PGOPTIONS`` and rejecting caller-supplied DSN ``options`` parameters).
-Restricts targets to local loopback / Unix socket endpoints by default; remote
-targets require BOTH --allow-remote and HNU_DASH_ALLOW_REMOTE_PREFLIGHT=1.
-Diagnostics are strictly non-identifying and never print raw psql errors, DSNs,
-remote hostnames, org slugs, UUIDs, emails, or signing key material.
+Rejects command-line DSN passwords; use standard libpq password-file
+authentication (``PGPASSFILE``, ``--passfile``, DSN ``passfile``, or
+``~/.pgpass``). Restricts targets to local loopback / Unix socket endpoints by
+default; remote targets require BOTH --allow-remote and
+HNU_DASH_ALLOW_REMOTE_PREFLIGHT=1. Diagnostics are strictly non-identifying
+and never print raw psql errors, DSNs, remote hostnames, org slugs, UUIDs,
+emails, or signing key material.
 """
 
 from __future__ import annotations
@@ -23,8 +26,11 @@ import sys
 from typing import Any, Mapping
 from urllib.parse import parse_qs, urlsplit
 
-DEFAULT_DSN = "postgresql://postgres:postgres@127.0.0.1:54322/postgres"
+DEFAULT_DSN = "postgresql://postgres@127.0.0.1:54322/postgres"
 ALLOW_REMOTE_ENV = "HNU_DASH_ALLOW_REMOTE_PREFLIGHT"
+PASSWORD_DENIED_ERROR = (
+    "dsn_password_denied (use PGPASSFILE, --passfile, passfile, or ~/.pgpass)"
+)
 
 OWNER_CHECKLIST = [
     "Owner policy approval required before adding non-synthetic operational exception corroboration categories (approved policy v2 currently accepts synthetic_organizer_observation / synthetic_event_record with ^synthetic:[A-Za-z0-9_-]{1,128}$ references only)",
@@ -167,8 +173,8 @@ def _parse_libpq_conninfo(dsn: str) -> dict[str, list[str]] | None:
 
 def _extract_target_specs(
     dsn: str, env: Mapping[str, str]
-) -> tuple[list[str], list[str], bool, bool] | None:
-    """Return (hosts, hostaddrs, uses_service, has_options) or None if DSN is malformed/ambiguous."""
+) -> tuple[list[str], list[str], bool, bool, bool] | None:
+    """Return (hosts, hostaddrs, uses_service, has_options, has_password) or None."""
     if not dsn or any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in dsn):
         return None
 
@@ -176,6 +182,7 @@ def _extract_target_specs(
     hostaddrs: list[str] = []
     uses_service = False
     has_options = False
+    has_password = False
 
     if dsn.lower().startswith(("postgresql://", "postgres://")):
         if any(ch.isspace() for ch in dsn):
@@ -188,6 +195,10 @@ def _extract_target_specs(
         if authority_hosts is None:
             return None
         hosts.extend(authority_hosts)
+        if parts.password is not None or (
+            "@" in parts.netloc and ":" in parts.netloc.rsplit("@", 1)[0]
+        ):
+            has_password = True
         query = parse_qs(parts.query, keep_blank_values=True)
         for value in query.get("host", []):
             hosts.extend(value.split(","))
@@ -197,6 +208,8 @@ def _extract_target_specs(
             uses_service = True
         if any(k.lower() == "options" for k in query):
             has_options = True
+        if any(k.lower() == "password" for k in query):
+            has_password = True
     elif "://" in dsn:
         return None
     else:
@@ -211,6 +224,8 @@ def _extract_target_specs(
             uses_service = True
         if any(k.lower() == "options" for k in params):
             has_options = True
+        if any(k.lower() == "password" for k in params):
+            has_password = True
 
     if not hosts and env.get("PGHOST"):
         hosts.extend(env["PGHOST"].split(","))
@@ -219,7 +234,7 @@ def _extract_target_specs(
     if env.get("PGSERVICE"):
         uses_service = True
 
-    return hosts, hostaddrs, uses_service, has_options
+    return hosts, hostaddrs, uses_service, has_options, has_password
 
 
 def classify_target(
@@ -230,17 +245,19 @@ def classify_target(
     """Validate target DSN and return 'local_loopback' or 'remote_authorized'.
 
     Raises PreflightError with a non-sensitive error code if the DSN is
-    malformed/ambiguous, supplies connection options, or if a non-loopback
-    target is not doubly authorized.
+    malformed/ambiguous, supplies connection options, contains an inline
+    password, or if a non-loopback target is not doubly authorized.
     """
     effective_env = os.environ if env is None else env
     specs = _extract_target_specs(dsn, effective_env)
     if specs is None:
         raise PreflightError("invalid_target_dsn")
 
-    hosts, hostaddrs, uses_service, has_options = specs
+    hosts, hostaddrs, uses_service, has_options, has_password = specs
     if has_options:
         raise PreflightError("unsafe_connection_options")
+    if has_password:
+        raise PreflightError(PASSWORD_DENIED_ERROR)
 
     is_loopback = (
         not uses_service
@@ -258,6 +275,14 @@ def classify_target(
     )
 
 
+def _validate_passfile(passfile: str | None) -> str | None:
+    if passfile is None:
+        return None
+    if not passfile.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in passfile):
+        raise PreflightError("invalid_passfile")
+    return passfile
+
+
 def _build_readonly_transaction_sql(sql: str) -> str:
     statement = sql.strip().rstrip(";")
     if not statement:
@@ -265,9 +290,22 @@ def _build_readonly_transaction_sql(sql: str) -> str:
     return f"BEGIN TRANSACTION READ ONLY;\n{statement};\nROLLBACK;\n"
 
 
-def run_readonly_json(dsn: str, sql: str, env: Mapping[str, str] | None = None) -> Any:
+def run_readonly_json(
+    dsn: str,
+    sql: str,
+    env: Mapping[str, str] | None = None,
+    passfile: str | None = None,
+) -> Any:
     """Execute a single SQL query inside an explicit read-only transaction."""
-    run_env = dict(os.environ if env is None else env)
+    effective_env = os.environ if env is None else env
+    specs = _extract_target_specs(dsn, effective_env)
+    if specs is not None and specs[4]:
+        raise PreflightError(PASSWORD_DENIED_ERROR)
+
+    run_env = dict(effective_env)
+    validated_passfile = _validate_passfile(passfile)
+    if validated_passfile is not None:
+        run_env["PGPASSFILE"] = validated_passfile
     run_env["PGOPTIONS"] = "-c default_transaction_read_only=on"
     tx_sql = _build_readonly_transaction_sql(sql)
 
@@ -589,7 +627,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dsn",
         default=DEFAULT_DSN,
-        help="PostgreSQL URI or libpq conninfo string (local loopback/Unix socket only by default).",
+        help=(
+            "Passwordless PostgreSQL URI or libpq conninfo string "
+            "(local loopback/Unix socket only by default)."
+        ),
+    )
+    parser.add_argument(
+        "--passfile",
+        default=None,
+        help=(
+            "Path to a libpq password file (sets PGPASSFILE for psql; "
+            "alternatively use PGPASSFILE, DSN passfile=, or ~/.pgpass)."
+        ),
     )
     parser.add_argument(
         "--allow-remote",
@@ -607,8 +656,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        passfile = _validate_passfile(args.passfile)
         target_class = classify_target(args.dsn, allow_remote=args.allow_remote)
-        snapshot = run_readonly_json(args.dsn, PREFLIGHT_SQL)
+        snapshot = run_readonly_json(args.dsn, PREFLIGHT_SQL, passfile=passfile)
     except PreflightError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

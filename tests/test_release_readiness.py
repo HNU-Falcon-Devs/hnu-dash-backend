@@ -74,13 +74,15 @@ def _make_snapshot(
 class TargetRestrictionTests(unittest.TestCase):
     def test_loopback_uris_and_libpq_permitted(self) -> None:
         cases = [
-            "postgresql://postgres:postgres@127.0.0.1:54322/postgres",
+            "postgresql://postgres@127.0.0.1:54322/postgres",
+            "postgresql://postgres@127.0.0.1:54322/postgres?passfile=/tmp/dash.pgpass",
             "postgres://postgres@localhost:5432/postgres",
             "postgresql://postgres@[::1]:54322/postgres",
             "postgresql:///postgres",
             "postgresql:///postgres?host=/var/run/postgresql",
             "postgresql:///postgres?hostaddr=127.0.0.1",
             "host=127.0.0.1 port=54322 dbname=postgres user=postgres",
+            "host=127.0.0.1 port=54322 dbname=postgres user=postgres passfile=/tmp/dash.pgpass",
             "host=localhost dbname=postgres",
             "host='::1' dbname=postgres",
             "host='/var/run/postgresql' dbname=postgres",
@@ -96,8 +98,8 @@ class TargetRestrictionTests(unittest.TestCase):
 
     def test_remote_targets_rejected_without_both_gates(self) -> None:
         remote_cases = [
-            ("postgresql://user:secret@db.example.supabase.co:5432/postgres", {}),
-            ("POSTGRESQL://user:secret@db.example.supabase.co:5432/postgres", {}),
+            ("postgresql://user@db.example.supabase.co:5432/postgres", {}),
+            ("POSTGRESQL://user@db.example.supabase.co:5432/postgres", {}),
             ("host=db.example.supabase.co port=5432 dbname=postgres", {}),
             ("hostaddr=203.0.113.10 dbname=postgres", {}),
             ("postgresql://127.0.0.1,db.example.supabase.co:5432/postgres", {}),
@@ -149,7 +151,7 @@ class TargetRestrictionTests(unittest.TestCase):
                 self.assertEqual(str(ctx.exception), "invalid_target_dsn")
 
     def test_main_rejects_remote_without_leaking_hostname_or_secret(self) -> None:
-        secret_dsn = "postgresql://admin:Sup3rS3cret!@db.tenant-prod.supabase.co:5432/postgres"
+        secret_dsn = "postgresql://admin@db.tenant-prod.supabase.co:5432/postgres"
         stderr = io.StringIO()
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -157,9 +159,53 @@ class TargetRestrictionTests(unittest.TestCase):
         self.assertEqual(code, 2)
         combined = stdout.getvalue() + stderr.getvalue()
         self.assertIn("remote_target_denied", combined)
-        self.assertNotIn("Sup3rS3cret", combined)
         self.assertNotIn("db.tenant-prod.supabase.co", combined)
         self.assertNotIn("admin", combined)
+
+    def test_password_bearing_dsns_rejected_without_leaking_credentials(self) -> None:
+        self.assertEqual(
+            cr.classify_target(cr.DEFAULT_DSN, allow_remote=False, env={}),
+            "local_loopback",
+        )
+        password_cases = [
+            ("postgresql://postgres:postgres@127.0.0.1:54322/postgres", False, {}),
+            ("postgres://user:Sup3rS3cret!@localhost:5432/postgres", False, {}),
+            ("postgresql://:Sup3rS3cret!@127.0.0.1:54322/postgres", False, {}),
+            ("postgresql://postgres:@127.0.0.1:54322/postgres", False, {}),
+            ("postgresql://user:p@ss@127.0.0.1:54322/postgres", False, {}),
+            (
+                "postgresql://user:Sup3rS3cret!@db.example.supabase.co:5432/postgres",
+                True,
+                {cr.ALLOW_REMOTE_ENV: "1"},
+            ),
+            ("postgresql://postgres@127.0.0.1:54322/postgres?password=Sup3rS3cret!", False, {}),
+            ("postgresql://postgres@127.0.0.1:54322/postgres?PASSWORD=Sup3rS3cret!", False, {}),
+            ("postgresql://postgres@127.0.0.1:54322/postgres?password=", False, {}),
+            ("host=127.0.0.1 port=54322 dbname=postgres user=postgres password=Sup3rS3cret!", False, {}),
+            ("host=127.0.0.1 dbname=postgres password='my secret'", False, {}),
+            ("host=127.0.0.1 dbname=postgres PASSWORD=Sup3rS3cret!", False, {}),
+            ("host=127.0.0.1 dbname=postgres password=", False, {}),
+        ]
+        for dsn, allow_remote, env in password_cases:
+            with self.subTest(dsn=dsn, allow_remote=allow_remote):
+                with self.assertRaises(cr.PreflightError) as ctx:
+                    cr.classify_target(dsn, allow_remote=allow_remote, env=env)
+                self.assertIn("dsn_password_denied", str(ctx.exception))
+
+        for bad_dsn in (
+            "postgresql://admin:Sup3rS3cret!@127.0.0.1:54322/postgres",
+            "host=127.0.0.1 dbname=postgres user=admin password=Sup3rS3cret!",
+        ):
+            with self.subTest(cli_dsn=bad_dsn):
+                stderr = io.StringIO()
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = cr.main(["--dsn", bad_dsn])
+                self.assertEqual(code, 2)
+                combined = stdout.getvalue() + stderr.getvalue()
+                self.assertIn("dsn_password_denied", combined)
+                for leak in ("Sup3rS3cret", "admin", "127.0.0.1"):
+                    self.assertNotIn(leak, combined)
 
     def test_connection_options_override_rejected_without_leaking_secrets(self) -> None:
         cases = [
@@ -282,6 +328,68 @@ class ConfidentialityAndEvaluationTests(unittest.TestCase):
                     with self.assertRaises(cr.PreflightError) as ctx:
                         cr.run_readonly_json(dsn, "SELECT '{}'::text;")
                 self.assertEqual(str(ctx.exception), "database_response_invalid")
+
+    def test_passfile_and_pgpassfile_authentication_and_direct_password_guard(self) -> None:
+        with mock.patch.object(cr.subprocess, "run") as run_mock:
+            with self.assertRaises(cr.PreflightError) as ctx:
+                cr.run_readonly_json(
+                    "postgresql://postgres:Sup3rS3cret!@127.0.0.1:54322/postgres",
+                    "SELECT '{}'::text;",
+                )
+        self.assertIn("dsn_password_denied", str(ctx.exception))
+        run_mock.assert_not_called()
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["psql"],
+            returncode=0,
+            stdout=json.dumps(_make_snapshot()) + "\n",
+            stderr="",
+        )
+        with mock.patch.object(cr.subprocess, "run", return_value=fake_proc) as run_mock:
+            result = cr.run_readonly_json(
+                "postgresql://postgres@127.0.0.1:54322/postgres",
+                "SELECT '{}'::text;",
+                env={"PGPASSFILE": "/tmp/custom.pgpass"},
+            )
+        self.assertIsInstance(result, dict)
+        called_env = run_mock.call_args.kwargs["env"]
+        self.assertEqual(called_env["PGPASSFILE"], "/tmp/custom.pgpass")
+        self.assertEqual(called_env["PGOPTIONS"], "-c default_transaction_read_only=on")
+        self.assertTrue(
+            run_mock.call_args.kwargs["input"].startswith("BEGIN TRANSACTION READ ONLY;\n")
+        )
+        self.assertTrue(run_mock.call_args.kwargs["input"].endswith("\nROLLBACK;\n"))
+
+        with mock.patch.object(cr.subprocess, "run", return_value=fake_proc) as run_mock:
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = cr.main([
+                    "--dsn",
+                    "postgresql://postgres@127.0.0.1:54322/postgres",
+                    "--passfile",
+                    "/tmp/cli.pgpass",
+                    "--json",
+                ])
+        self.assertEqual(code, 0)
+        called_cmd = run_mock.call_args.args[0]
+        called_env = run_mock.call_args.kwargs["env"]
+        self.assertEqual(called_env["PGPASSFILE"], "/tmp/cli.pgpass")
+        self.assertNotIn("password", " ".join(called_cmd).lower())
+
+        for bad_passfile in ("", "   ", "/tmp/bad\n.pgpass"):
+            with self.subTest(passfile=bad_passfile):
+                stderr = io.StringIO()
+                with mock.patch.object(cr.subprocess, "run") as run_mock:
+                    with contextlib.redirect_stderr(stderr):
+                        code = cr.main([
+                            "--dsn",
+                            "postgresql://postgres@127.0.0.1:54322/postgres",
+                            "--passfile",
+                            bad_passfile,
+                        ])
+                self.assertEqual(code, 2)
+                self.assertIn("invalid_passfile", stderr.getvalue())
+                run_mock.assert_not_called()
 
     def test_json_and_text_output_contain_aggregate_counts_only(self) -> None:
         snap = _make_snapshot()
