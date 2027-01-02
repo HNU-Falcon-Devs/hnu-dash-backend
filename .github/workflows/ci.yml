@@ -21,6 +21,8 @@ jobs:
       - run: npm run supabase -- --version
       - name: Test CSV import conversion
         run: python3 -m unittest discover -s test -p 'test_*.py' -v
+      - name: Test release-readiness preflight checker
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
       - name: Start local Supabase
         run: npm run supabase -- start
       - name: Verify cold authenticated legacy creation and compatibility

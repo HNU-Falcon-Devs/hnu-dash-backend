@@ -20,7 +20,12 @@ forward migration introduces them.
 
 ## Target restrictions
 
-* Every query executes with `PGOPTIONS=-c default_transaction_read_only=on`.
+* Every query executes inside an explicit
+  `BEGIN TRANSACTION READ ONLY; ... ROLLBACK;` block via `psql -f -` with
+  `ON_ERROR_STOP=1` and `PGOPTIONS=-c default_transaction_read_only=on`
+  (overwriting any caller `PGOPTIONS`). Caller-supplied DSN `options`
+  parameters are rejected fail-closed with exit code `2`
+  (`unsafe_connection_options`).
 * By default, only local loopback and Unix socket targets are permitted
   (`127.0.0.1`, `localhost`, `::1`, or empty/Unix socket path, with no remote
   `hostaddr`, `service`, `PGHOST`, `PGHOSTADDR`, or `PGSERVICE`).

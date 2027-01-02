@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Read-only controlled-release preflight checker for HNU-DASH Backend.
 
-Runs strictly read-only SELECT queries via psql (with
-default_transaction_read_only=on). Restricts targets to local loopback / Unix
-socket endpoints by default; remote targets require BOTH --allow-remote and
-HNU_DASH_ALLOW_REMOTE_PREFLIGHT=1. Diagnostics are strictly non-identifying
-and never print raw psql errors, DSNs, remote hostnames, org slugs, UUIDs,
-emails, or signing key material.
+Runs strictly read-only SELECT queries via psql inside an explicit
+``BEGIN TRANSACTION READ ONLY; ... ROLLBACK;`` transaction with
+``PGOPTIONS=-c default_transaction_read_only=on`` (overwriting caller
+``PGOPTIONS`` and rejecting caller-supplied DSN ``options`` parameters).
+Restricts targets to local loopback / Unix socket endpoints by default; remote
+targets require BOTH --allow-remote and HNU_DASH_ALLOW_REMOTE_PREFLIGHT=1.
+Diagnostics are strictly non-identifying and never print raw psql errors, DSNs,
+remote hostnames, org slugs, UUIDs, emails, or signing key material.
 """
 
 from __future__ import annotations
@@ -165,14 +167,15 @@ def _parse_libpq_conninfo(dsn: str) -> dict[str, list[str]] | None:
 
 def _extract_target_specs(
     dsn: str, env: Mapping[str, str]
-) -> tuple[list[str], list[str], bool] | None:
-    """Return (hosts, hostaddrs, uses_service) or None if DSN is malformed/ambiguous."""
+) -> tuple[list[str], list[str], bool, bool] | None:
+    """Return (hosts, hostaddrs, uses_service, has_options) or None if DSN is malformed/ambiguous."""
     if not dsn or any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in dsn):
         return None
 
     hosts: list[str] = []
     hostaddrs: list[str] = []
     uses_service = False
+    has_options = False
 
     if dsn.lower().startswith(("postgresql://", "postgres://")):
         if any(ch.isspace() for ch in dsn):
@@ -192,6 +195,8 @@ def _extract_target_specs(
             hostaddrs.extend(value.split(","))
         if "service" in query:
             uses_service = True
+        if any(k.lower() == "options" for k in query):
+            has_options = True
     elif "://" in dsn:
         return None
     else:
@@ -204,6 +209,8 @@ def _extract_target_specs(
             hostaddrs.extend(value.split(","))
         if "service" in params:
             uses_service = True
+        if any(k.lower() == "options" for k in params):
+            has_options = True
 
     if not hosts and env.get("PGHOST"):
         hosts.extend(env["PGHOST"].split(","))
@@ -212,7 +219,7 @@ def _extract_target_specs(
     if env.get("PGSERVICE"):
         uses_service = True
 
-    return hosts, hostaddrs, uses_service
+    return hosts, hostaddrs, uses_service, has_options
 
 
 def classify_target(
@@ -223,14 +230,18 @@ def classify_target(
     """Validate target DSN and return 'local_loopback' or 'remote_authorized'.
 
     Raises PreflightError with a non-sensitive error code if the DSN is
-    malformed/ambiguous or if a non-loopback target is not doubly authorized.
+    malformed/ambiguous, supplies connection options, or if a non-loopback
+    target is not doubly authorized.
     """
     effective_env = os.environ if env is None else env
     specs = _extract_target_specs(dsn, effective_env)
     if specs is None:
         raise PreflightError("invalid_target_dsn")
 
-    hosts, hostaddrs, uses_service = specs
+    hosts, hostaddrs, uses_service, has_options = specs
+    if has_options:
+        raise PreflightError("unsafe_connection_options")
+
     is_loopback = (
         not uses_service
         and all(_is_loopback_host(h) for h in hosts)
@@ -247,12 +258,18 @@ def classify_target(
     )
 
 
+def _build_readonly_transaction_sql(sql: str) -> str:
+    statement = sql.strip().rstrip(";")
+    if not statement:
+        raise PreflightError("database_response_invalid")
+    return f"BEGIN TRANSACTION READ ONLY;\n{statement};\nROLLBACK;\n"
+
+
 def run_readonly_json(dsn: str, sql: str, env: Mapping[str, str] | None = None) -> Any:
-    """Execute a single read-only SQL query returning a JSON document."""
+    """Execute a single SQL query inside an explicit read-only transaction."""
     run_env = dict(os.environ if env is None else env)
-    existing_opts = run_env.get("PGOPTIONS", "").strip()
-    ro_opt = "-c default_transaction_read_only=on"
-    run_env["PGOPTIONS"] = f"{existing_opts} {ro_opt}".strip()
+    run_env["PGOPTIONS"] = "-c default_transaction_read_only=on"
+    tx_sql = _build_readonly_transaction_sql(sql)
 
     cmd = [
         "psql",
@@ -264,11 +281,18 @@ def run_readonly_json(dsn: str, sql: str, env: Mapping[str, str] | None = None) 
         "-A",
         "-v",
         "ON_ERROR_STOP=1",
-        "-c",
-        sql,
+        "-f",
+        "-",
     ]
     try:
-        proc = subprocess.run(cmd, env=run_env, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            env=run_env,
+            input=tx_sql,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     except FileNotFoundError as exc:
         raise PreflightError("psql_not_found") from exc
 

@@ -161,6 +161,33 @@ class TargetRestrictionTests(unittest.TestCase):
         self.assertNotIn("db.tenant-prod.supabase.co", combined)
         self.assertNotIn("admin", combined)
 
+    def test_connection_options_override_rejected_without_leaking_secrets(self) -> None:
+        cases = [
+            ("postgresql://127.0.0.1:54322/postgres?options=-c%20default_transaction_read_only%3Doff", False, {}),
+            ("postgresql://127.0.0.1:54322/postgres?OPTIONS=-c%20default_transaction_read_only%3Doff", True, {cr.ALLOW_REMOTE_ENV: "1"}),
+            ("host=127.0.0.1 dbname=postgres options='-c default_transaction_read_only=off'", False, {}),
+            ("postgresql://admin:Sup3rS3cret!@db.example.supabase.co:5432/postgres?options=-c%20default_transaction_read_only%3Doff", True, {cr.ALLOW_REMOTE_ENV: "1"}),
+        ]
+        for dsn, allow_remote, env in cases:
+            with self.subTest(dsn=dsn, allow_remote=allow_remote):
+                with self.assertRaises(cr.PreflightError) as ctx:
+                    cr.classify_target(dsn, allow_remote=allow_remote, env=env)
+                self.assertEqual(str(ctx.exception), "unsafe_connection_options")
+
+        secret_dsn = (
+            "postgresql://admin:Sup3rS3cret!@127.0.0.1:54322/postgres"
+            "?options=-c%20default_transaction_read_only%3Doff"
+        )
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cr.main(["--dsn", secret_dsn])
+        self.assertEqual(code, 2)
+        combined = stdout.getvalue() + stderr.getvalue()
+        self.assertIn("unsafe_connection_options", combined)
+        for leak in ("Sup3rS3cret", "admin", "default_transaction_read_only", "127.0.0.1"):
+            self.assertNotIn(leak, combined)
+
 
 class ConfidentialityAndEvaluationTests(unittest.TestCase):
     def test_preflight_sql_omits_org_identifiers_and_enforces_approved_policy(self) -> None:
@@ -191,6 +218,70 @@ class ConfidentialityAndEvaluationTests(unittest.TestCase):
         self.assertIn("database_query_failed (exit_code=2)", combined)
         for leak in ("secret_user", "db.secret.internal", "password", "leak_stdout_token"):
             self.assertNotIn(leak, combined)
+
+    def test_run_readonly_json_enforces_explicit_readonly_tx_rollback_and_sanitizes_pgoptions(
+        self,
+    ) -> None:
+        fake_proc = subprocess.CompletedProcess(
+            args=["psql"],
+            returncode=0,
+            stdout='{"ok": true}\n',
+            stderr="",
+        )
+        sql = "SELECT jsonb_build_object('ok', true)::text;"
+        dsn = (
+            "postgresql://127.0.0.1:54322/postgres"
+            "?options=-c%20default_transaction_read_only%3Doff"
+        )
+        with mock.patch.object(cr.subprocess, "run", return_value=fake_proc) as run_mock:
+            result = cr.run_readonly_json(
+                dsn,
+                sql,
+                env={"PGOPTIONS": "-c default_transaction_read_only=off"},
+            )
+        self.assertEqual(result, {"ok": True})
+        called_cmd = run_mock.call_args.args[0]
+        called_kwargs = run_mock.call_args.kwargs
+        self.assertEqual(
+            called_kwargs["env"]["PGOPTIONS"],
+            "-c default_transaction_read_only=on",
+        )
+        self.assertIn("-v", called_cmd)
+        self.assertIn("ON_ERROR_STOP=1", called_cmd)
+        self.assertIn("-f", called_cmd)
+        self.assertIn("-", called_cmd)
+        self.assertNotIn("-c", called_cmd)
+        called_input = called_kwargs["input"]
+        self.assertTrue(called_input.startswith("BEGIN TRANSACTION READ ONLY;\n"))
+        self.assertIn("SELECT jsonb_build_object('ok', true)::text;", called_input)
+        self.assertTrue(called_input.endswith("\nROLLBACK;\n"))
+
+    def test_readonly_transaction_sql_error_and_invalid_json_handling(self) -> None:
+        dsn = "postgresql://127.0.0.1:54322/postgres"
+        err_proc = subprocess.CompletedProcess(
+            args=["psql"],
+            returncode=3,
+            stdout="",
+            stderr="ERROR: cannot execute INSERT in a read-only transaction\nDETAIL: secret_row",
+        )
+        with mock.patch.object(cr.subprocess, "run", return_value=err_proc):
+            with self.assertRaises(cr.PreflightError) as ctx:
+                cr.run_readonly_json(dsn, "INSERT INTO public.organizations VALUES (default);")
+        self.assertEqual(str(ctx.exception), "database_query_failed (exit_code=3)")
+        self.assertNotIn("secret_row", str(ctx.exception))
+
+        for bad_stdout in ("not-json", ""):
+            with self.subTest(stdout=bad_stdout):
+                bad_proc = subprocess.CompletedProcess(
+                    args=["psql"],
+                    returncode=0,
+                    stdout=bad_stdout,
+                    stderr="",
+                )
+                with mock.patch.object(cr.subprocess, "run", return_value=bad_proc):
+                    with self.assertRaises(cr.PreflightError) as ctx:
+                        cr.run_readonly_json(dsn, "SELECT '{}'::text;")
+                self.assertEqual(str(ctx.exception), "database_response_invalid")
 
     def test_json_and_text_output_contain_aggregate_counts_only(self) -> None:
         snap = _make_snapshot()
